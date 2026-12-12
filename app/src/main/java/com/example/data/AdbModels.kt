@@ -104,3 +104,10 @@ enum class RemoteKeyEvent(
   APP_SWITCH(187, "Đa nhiệm"),
   VOICE_ASSIST(231, "Mic / Giọng nói"),
 }
+
+enum class LiveMirrorMode {
+  IDLE,
+  VIDEO_H264,
+  FRAME_STREAM,
+}
+

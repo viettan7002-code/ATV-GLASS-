@@ -123,6 +123,9 @@ fun TvRemoteApp(
 
   val tvScreenBitmap by viewModel.tvScreenBitmap.collectAsStateWithLifecycle()
   val isMirroringLive by viewModel.isMirroringLive.collectAsStateWithLifecycle()
+  val liveMirrorMode by viewModel.liveMirrorMode.collectAsStateWithLifecycle()
+  val hasRenderedVideoFrame by viewModel.hasRenderedVideoFrame.collectAsStateWithLifecycle()
+  val videoAspectRatio by viewModel.videoAspectRatio.collectAsStateWithLifecycle()
   val isCapturingFrame by viewModel.isCapturingFrame.collectAsStateWithLifecycle()
   val mirrorError by viewModel.mirrorError.collectAsStateWithLifecycle()
 
@@ -367,12 +370,17 @@ fun TvRemoteApp(
                   connectionState = connectionState,
                   tvScreenBitmap = tvScreenBitmap,
                   isMirroringLive = isMirroringLive,
+                  liveMirrorMode = liveMirrorMode,
+                  hasRenderedVideoFrame = hasRenderedVideoFrame,
+                  videoAspectRatio = videoAspectRatio,
                   isCapturingFrame = isCapturingFrame,
                   mirrorError = mirrorError,
                   onToggleLiveMirroring = viewModel::toggleLiveMirroring,
                   onStopMirroring = viewModel::stopLiveMirroring,
                   onCaptureSingleFrame = viewModel::captureSingleFrame,
                   onSendScreenTap = viewModel::sendScreenTap,
+                  onAttachMirrorSurface = viewModel::attachMirrorSurface,
+                  onDetachMirrorSurface = viewModel::detachMirrorSurface,
                   onSendKey = viewModel::sendRemoteKey,
                   onSendText = viewModel::sendTextInput,
                   onGoToConnect = { navigateToTab(ConnectRoute) },

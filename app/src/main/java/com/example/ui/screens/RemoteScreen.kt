@@ -4,26 +4,23 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
 import android.speech.RecognizerIntent
+import android.view.Surface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
@@ -37,29 +34,22 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.CameraAlt
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
-import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Input
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VolumeDown
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -70,7 +60,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -79,34 +68,29 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import com.example.data.LiveMirrorMode
 import com.example.data.RemoteKeyEvent
 import com.example.data.TvConnectionState
 import com.example.ui.components.CollapsibleGuideCard
+import com.example.ui.components.FullscreenTvMirrorDialog
 import com.example.ui.components.GlassActionButton
 import com.example.ui.components.GlassCard
 import com.example.ui.components.HelpQuestionButton
+import com.example.ui.components.LiveTvMirrorCard
 import com.example.ui.theme.AccentCyan
 import com.example.ui.theme.AccentIndigo
-import com.example.ui.theme.BgObsidianTop
 import com.example.ui.theme.GlassBorderLight
 import com.example.ui.theme.GlassBorderSoft
 import com.example.ui.theme.GlassFillBase
-import com.example.ui.theme.GlassFillDark
 import com.example.ui.theme.GlassFillElevated
-import com.example.ui.theme.StatusConnected
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TextMuted
@@ -118,12 +102,17 @@ fun RemoteScreen(
   connectionState: TvConnectionState,
   tvScreenBitmap: Bitmap?,
   isMirroringLive: Boolean,
+  liveMirrorMode: LiveMirrorMode,
+  hasRenderedVideoFrame: Boolean,
+  videoAspectRatio: Float,
   isCapturingFrame: Boolean,
   mirrorError: String?,
   onToggleLiveMirroring: () -> Unit,
   onStopMirroring: () -> Unit,
   onCaptureSingleFrame: () -> Unit,
   onSendScreenTap: (normalizedX: Float, normalizedY: Float) -> Unit,
+  onAttachMirrorSurface: (Surface) -> Unit,
+  onDetachMirrorSurface: (Surface) -> Unit,
   onSendKey: (RemoteKeyEvent) -> Unit,
   onSendText: (text: String, pressEnter: Boolean) -> Unit,
   onGoToConnect: () -> Unit,
@@ -170,51 +159,22 @@ fun RemoteScreen(
     }
   }
 
-  if (showFullscreenMirror && tvScreenBitmap != null) {
-    Dialog(
-      onDismissRequest = { showFullscreenMirror = false },
-      properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-      Box(
-        modifier = Modifier.fillMaxSize().background(BgObsidianTop),
-        contentAlignment = Alignment.Center,
-      ) {
-        InteractiveTvScreenImage(
-          bitmap = tvScreenBitmap,
-          onTap = { nx, ny ->
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-            onSendScreenTap(nx, ny)
-          },
-          modifier = Modifier.fillMaxSize(),
-        )
-        Row(
-          modifier =
-            Modifier
-              .align(Alignment.TopEnd)
-              .padding(16.dp)
-              .clip(RoundedCornerShape(50))
-              .background(GlassFillDark.copy(alpha = 0.85f))
-              .border(1.dp, GlassBorderLight, RoundedCornerShape(50))
-              .padding(horizontal = 6.dp, vertical = 2.dp),
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          IconButton(onClick = onToggleLiveMirroring) {
-            Icon(
-              imageVector = if (isMirroringLive) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-              contentDescription = if (isMirroringLive) "Tạm dừng" else "Phát trực tiếp",
-              tint = AccentCyan,
-            )
-          }
-          IconButton(onClick = { showFullscreenMirror = false }) {
-            Icon(
-              imageVector = Icons.Rounded.Close,
-              contentDescription = "Thu nhỏ màn hình TV",
-              tint = TextPrimary,
-            )
-          }
-        }
-      }
-    }
+  val canOpenFullscreen =
+    (liveMirrorMode == LiveMirrorMode.VIDEO_H264 && hasRenderedVideoFrame) || tvScreenBitmap != null
+
+  if (showFullscreenMirror && canOpenFullscreen) {
+    FullscreenTvMirrorDialog(
+      tvScreenBitmap = tvScreenBitmap,
+      isMirroringLive = isMirroringLive,
+      liveMirrorMode = liveMirrorMode,
+      hasRenderedVideoFrame = hasRenderedVideoFrame,
+      videoAspectRatio = videoAspectRatio,
+      onToggleLiveMirroring = onToggleLiveMirroring,
+      onSendScreenTap = onSendScreenTap,
+      onAttachSurface = onAttachMirrorSurface,
+      onDetachSurface = onDetachMirrorSurface,
+      onDismiss = { showFullscreenMirror = false },
+    )
   }
 
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -225,178 +185,23 @@ fun RemoteScreen(
     ) {
       // Màn hình TV trực tiếp ngay đầu trang Remote
       item {
-        GlassCard(
-          highlighted = isMirroringLive,
-          modifier = Modifier.fillMaxWidth(),
-          contentPadding = PaddingValues(14.dp),
-        ) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.LiveTv,
-                contentDescription = null,
-                tint = if (isMirroringLive) StatusConnected else AccentCyan,
-              )
-              Column {
-                Text(
-                  text = "Màn hình TV trực tiếp",
-                  style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                  text =
-                    if (isMirroringLive) "Đang cập nhật trực tiếp • Chạm lên màn hình để bấm"
-                    else "Xem và chạm trực tiếp lên màn hình TV",
-                  style = MaterialTheme.typography.labelMedium,
-                  color = if (isMirroringLive) StatusConnected else TextMuted,
-                )
-              }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-              if (tvScreenBitmap != null) {
-                IconButton(
-                  onClick = { showFullscreenMirror = true },
-                  modifier = Modifier.testTag("fullscreen_tv_screen_button"),
-                ) {
-                  Icon(
-                    imageVector = Icons.Rounded.Fullscreen,
-                    contentDescription = "Phóng to màn hình TV",
-                    tint = TextPrimary,
-                  )
-                }
-              }
-              HelpQuestionButton(
-                title = "Mở màn hình TV trực tiếp",
-                steps =
-                  listOf(
-                    "Nhấn 'Mở màn hình TV' để liên tục truyền khung hình màn hình Android TV về điện thoại qua Wi-Fi.",
-                    "Bạn có thể chạm trực tiếp vào bất kỳ nút hoặc ứng dụng nào trên hình ảnh TV để nhấn (input tap) ngay lập tức.",
-                    "Nhấn nút Phóng to ở góc trên để xem toàn màn hình, hoặc nhấn 'Chụp ảnh' để lấy 1 khung hình tiết kiệm băng thông.",
-                  ),
-                safetyNote =
-                  "Một số ứng dụng bản quyền (như Netflix, K+, DRM) có thể bảo mật hiển thị màn hình đen khi chụp qua ADB.",
-                testTag = "help_live_tv_screen_button",
-              )
-            }
-          }
-
-          Spacer(modifier = Modifier.height(10.dp))
-
-          Box(
-            modifier =
-              Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(18.dp))
-                .background(GlassFillDark)
-                .border(1.dp, GlassBorderLight, RoundedCornerShape(18.dp)),
-            contentAlignment = Alignment.Center,
-          ) {
-            if (tvScreenBitmap != null) {
-              InteractiveTvScreenImage(
-                bitmap = tvScreenBitmap,
-                onTap = { nx, ny ->
-                  haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                  onSendScreenTap(nx, ny)
-                },
-                modifier = Modifier.fillMaxSize().testTag("tv_live_screen_canvas"),
-              )
-            } else {
-              Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(16.dp),
-              ) {
-                if (isCapturingFrame) {
-                  CircularProgressIndicator(
-                    modifier = Modifier.size(28.dp),
-                    color = AccentCyan,
-                    strokeWidth = 2.5.dp,
-                  )
-                  Text(
-                    text = "Đang tải khung hình từ TV...",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TextSecondary,
-                  )
-                } else {
-                  Icon(
-                    imageVector = Icons.Rounded.LiveTv,
-                    contentDescription = null,
-                    tint = TextMuted,
-                    modifier = Modifier.size(34.dp),
-                  )
-                  Text(
-                    text = mirrorError ?: "Nhấn 'Mở màn hình TV' để xem trực tiếp tại đây",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (mirrorError != null) StatusError else TextMuted,
-                  )
-                }
-              }
-            }
-          }
-
-          Spacer(modifier = Modifier.height(10.dp))
-
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            GlassActionButton(
-              onClick = onToggleLiveMirroring,
-              enabled = isConnected,
-              accent = !isMirroringLive,
-              danger = isMirroringLive,
-              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-              modifier = Modifier.weight(1.4f).testTag("toggle_live_tv_screen_button"),
-            ) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-              ) {
-                Icon(
-                  imageVector = if (isMirroringLive) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                  contentDescription = null,
-                  tint = if (isMirroringLive) StatusError else AccentCyan,
-                  modifier = Modifier.size(18.dp),
-                )
-                Text(
-                  text = if (isMirroringLive) "Dừng trực tiếp" else "Mở màn hình TV",
-                  style = MaterialTheme.typography.labelLarge,
-                  color = TextPrimary,
-                )
-              }
-            }
-            GlassActionButton(
-              onClick = onCaptureSingleFrame,
-              enabled = isConnected && !isCapturingFrame,
-              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-              modifier = Modifier.weight(1f).testTag("capture_tv_frame_button"),
-            ) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.CameraAlt,
-                  contentDescription = null,
-                  tint = TextPrimary,
-                  modifier = Modifier.size(16.dp),
-                )
-                Text(
-                  text = "Chụp 1 ảnh",
-                  style = MaterialTheme.typography.labelMedium,
-                  color = TextPrimary,
-                )
-              }
-            }
-          }
-        }
+        LiveTvMirrorCard(
+          isConnected = isConnected,
+          tvScreenBitmap = tvScreenBitmap,
+          isMirroringLive = isMirroringLive,
+          liveMirrorMode = liveMirrorMode,
+          hasRenderedVideoFrame = hasRenderedVideoFrame,
+          videoAspectRatio = videoAspectRatio,
+          isCapturingFrame = isCapturingFrame,
+          mirrorError = mirrorError,
+          isFullscreenOpen = showFullscreenMirror,
+          onOpenFullscreen = { showFullscreenMirror = true },
+          onToggleLiveMirroring = onToggleLiveMirroring,
+          onCaptureSingleFrame = onCaptureSingleFrame,
+          onSendScreenTap = onSendScreenTap,
+          onAttachSurface = onAttachMirrorSurface,
+          onDetachSurface = onDetachMirrorSurface,
+        )
       }
 
       // Hàng phím trên cùng: Nguồn, Cài đặt, Nguồn vào, Tắt tiếng
@@ -823,28 +628,6 @@ fun RemoteScreen(
       item { Spacer(modifier = Modifier.height(12.dp)) }
     }
   }
-}
-
-@Composable
-private fun InteractiveTvScreenImage(
-  bitmap: Bitmap,
-  onTap: (normalizedX: Float, normalizedY: Float) -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
-  Image(
-    bitmap = imageBitmap,
-    contentDescription = "Màn hình Android TV trực tiếp, chạm để điều khiển",
-    contentScale = ContentScale.Fit,
-    modifier =
-      modifier.pointerInput(bitmap) {
-        detectTapGestures { offset ->
-          val w = size.width.toFloat().coerceAtLeast(1f)
-          val h = size.height.toFloat().coerceAtLeast(1f)
-          onTap(offset.x / w, offset.y / h)
-        }
-      },
-  )
 }
 
 @Composable

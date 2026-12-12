@@ -11,6 +11,7 @@ import dadb.AdbConnectionClosedException
 import dadb.AdbException
 import dadb.AdbKeyPair
 import dadb.AdbShellResponse
+import dadb.AdbStream
 import dadb.AdbTimeoutException
 import dadb.Dadb
 import dadb.InstallResult
@@ -18,6 +19,7 @@ import dadb.SyncResult
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -26,6 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -37,6 +40,8 @@ class AdbClientManager(private val context: Context) {
   private val connectionMutex = Mutex()
   private val screenCaptureMutex = Mutex()
   private var activeDadb: Dadb? = null
+  private var lastHost: String? = null
+  private var lastPort: Int = 5555
 
   private fun getOrCreateKeyPair(): AdbKeyPair {
     val privateKeyFile = File(context.filesDir, "adbkey")
@@ -51,46 +56,81 @@ class AdbClientManager(private val context: Context) {
     withContext(Dispatchers.IO) {
       connectionMutex.withLock {
         runCatching {
-          activeDadb?.close()
+          val hadPrevious = activeDadb != null
+          runCatching { activeDadb?.close() }
           activeDadb = null
+          if (hadPrevious) {
+            delay(300)
+          }
 
           val keyPair = getOrCreateKeyPair()
-          val dadb = Dadb.create(ip, port, keyPair)
-          activeDadb = dadb
+          var dadb: Dadb? = null
+          var lastError: Throwable? = null
 
-          val model = dadb.shell("getprop ro.product.model").output.trim().ifEmpty { "Android TV" }
-          val manufacturer =
-            dadb.shell("getprop ro.product.manufacturer").output.trim().ifEmpty { "Thiết bị TV" }
-          val androidVer =
-            dadb.shell("getprop ro.build.version.release").output.trim().ifEmpty { "?" }
-          val sdkVer = dadb.shell("getprop ro.build.version.sdk").output.trim().ifEmpty { "?" }
-          val wmSize =
-            dadb
-              .shell("wm size")
-              .output
-              .lineSequence()
-              .firstOrNull { it.contains("Physical size:") }
-              ?.substringAfter("Physical size:")
-              ?.trim()
-              ?: "1920x1080"
+          // Thử tối đa 2 lần nếu TV vừa đóng socket cũ hoặc mới thức dậy Wi-Fi
+          for (attempt in 1..2) {
+            try {
+              val candidate = Dadb.create(ip, port, keyPair)
+              val model =
+                candidate.shell("getprop ro.product.model").output.trim().ifEmpty { "Android TV" }
+              dadb = candidate
+              activeDadb = candidate
+              lastHost = ip
+              lastPort = port
 
-          val dims = wmSize.split("x")
-          val tvW = dims.getOrNull(0)?.trim()?.toIntOrNull() ?: 1920
-          val tvH = dims.getOrNull(1)?.trim()?.toIntOrNull() ?: 1080
+              val manufacturer =
+                runCatching {
+                  candidate.shell("getprop ro.product.manufacturer").output.trim()
+                }.getOrNull().orEmpty().ifEmpty { "Thiết bị TV" }
+              val androidVer =
+                runCatching {
+                  candidate.shell("getprop ro.build.version.release").output.trim()
+                }.getOrNull().orEmpty().ifEmpty { "?" }
+              val sdkVer =
+                runCatching {
+                  candidate.shell("getprop ro.build.version.sdk").output.trim()
+                }.getOrNull().orEmpty().ifEmpty { "?" }
 
-          TvDeviceInfo(
-            ip = ip,
-            port = port,
-            model = model,
-            manufacturer = manufacturer,
-            androidVersion = androidVer,
-            sdkVersion = sdkVer,
-            resolution = wmSize,
-            tvWidth = tvW,
-            tvHeight = tvH,
-          )
+              val wmSize =
+                runCatching {
+                  candidate
+                    .shell("wm size")
+                    .output
+                    .lineSequence()
+                    .firstOrNull { it.contains("Physical size:") }
+                    ?.substringAfter("Physical size:")
+                    ?.trim()
+                }.getOrNull().orEmpty().ifEmpty { "1920x1080" }
+
+              val dims = wmSize.split("x")
+              val tvW = dims.getOrNull(0)?.trim()?.toIntOrNull() ?: 1920
+              val tvH = dims.getOrNull(1)?.trim()?.toIntOrNull() ?: 1080
+
+              return@runCatching TvDeviceInfo(
+                ip = ip,
+                port = port,
+                model = model,
+                manufacturer = manufacturer,
+                androidVersion = androidVer,
+                sdkVersion = sdkVer,
+                resolution = wmSize,
+                tvWidth = tvW,
+                tvHeight = tvH,
+              )
+            } catch (t: Throwable) {
+              lastError = t
+              runCatching { dadb?.close() }
+              dadb = null
+              activeDadb = null
+              if (t is AdbAuthException || attempt == 2) {
+                throw t
+              }
+              delay(450)
+            }
+          }
+          throw (lastError ?: IllegalStateException("Không thể kết nối tới $ip:$port"))
         }.recoverCatching { throwable ->
-          activeDadb?.close()
+          runCatching { activeDadb?.close() }
           activeDadb = null
           throw IllegalStateException(mapAdbErrorToVietnamese(throwable), throwable)
         }
@@ -100,6 +140,8 @@ class AdbClientManager(private val context: Context) {
   suspend fun disconnect() =
     withContext(Dispatchers.IO) {
       connectionMutex.withLock {
+        lastHost = null
+        runCatching { activeDadb?.shell("pkill -2 screenrecord || killall -2 screenrecord") }
         runCatching { activeDadb?.shell("rm -f /data/local/tmp/atv_screen.png") }
         runCatching { activeDadb?.close() }
         activeDadb = null
@@ -111,11 +153,45 @@ class AdbClientManager(private val context: Context) {
       ?: throw IllegalStateException("Chưa kết nối tới Android TV. Vui lòng kết nối IP:5555 trước.")
   }
 
+  private suspend fun <T> withReconnect(block: suspend (Dadb) -> T): T {
+    return try {
+      val current = requireDadb()
+      block(current)
+    } catch (e: Throwable) {
+      val isClosed = e is AdbConnectionClosedException || e is IOException
+      val host = lastHost
+      if (isClosed && host != null) {
+        val reconnected =
+          connectionMutex.withLock {
+            runCatching { activeDadb?.close() }
+            activeDadb = null
+            delay(250)
+            val keyPair = getOrCreateKeyPair()
+            Dadb.create(host, lastPort, keyPair).also { activeDadb = it }
+          }
+        block(reconnected)
+      } else {
+        throw e
+      }
+    }
+  }
+
+  suspend fun openRawStream(destination: String): Result<AdbStream> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        withReconnect { dadb -> dadb.open(destination) }
+      }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
+    }
+
+  suspend fun stopRemoteScreenRecord() =
+    withContext(Dispatchers.IO) {
+      runCatching { activeDadb?.shell("pkill -2 screenrecord || killall -2 screenrecord") }
+    }
+
   suspend fun sendKeyEvent(keyCode: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val dadb = requireDadb()
-        val resp = dadb.shell("input keyevent $keyCode")
+        val resp = withReconnect { it.shell("input keyevent $keyCode") }
         if (resp.exitCode != 0) {
           throw IllegalStateException("TV từ chối phím lệnh (mã ${resp.exitCode}): ${resp.allOutput}")
         }
@@ -125,8 +201,7 @@ class AdbClientManager(private val context: Context) {
   suspend fun sendTap(x: Int, y: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val dadb = requireDadb()
-        val resp = dadb.shell("input tap $x $y")
+        val resp = withReconnect { it.shell("input tap $x $y") }
         if (resp.exitCode != 0) {
           throw IllegalStateException("Không thể chạm tại ($x, $y): ${resp.allOutput}")
         }
@@ -138,51 +213,108 @@ class AdbClientManager(private val context: Context) {
       screenCaptureMutex.withLock {
         val localFile = File(context.cacheDir, "tv_screen_capture.png")
         runCatching {
-          val dadb = requireDadb()
-          val remotePath = "/data/local/tmp/atv_screen.png"
-          val capResp = dadb.shell("screencap -p $remotePath")
-          if (capResp.exitCode != 0) {
-            throw IllegalStateException(
-              "Không chụp được màn hình TV: ${capResp.allOutput.ifBlank { "Lỗi screencap" }}"
-            )
-          }
+          withReconnect { dadb ->
+            // Ưu tiên đọc luồng ảnh PNG trực tiếp qua exec:screencap -p (không cần ghi file tạm trên TV)
+            val directBytes =
+              runCatching {
+                dadb.open("exec:screencap -p").use { stream ->
+                  stream.source.readByteArray()
+                }
+              }.getOrNull()
 
-          when (val pullResult = dadb.pull(localFile, remotePath)) {
-            is SyncResult.Success -> Unit
-            is SyncResult.Failure ->
-              throw IllegalStateException("Không tải được ảnh màn hình TV: ${pullResult.reason}")
-          }
+            if (directBytes != null && isPngHeader(directBytes)) {
+              decodeSampledBitmapFromBytes(directBytes, maxDimension = 1280)
+                ?: throw IllegalStateException("Không giải mã được khung hình trực tiếp từ TV.")
+            } else {
+              val remotePath = "/data/local/tmp/atv_screen.png"
+              val capResp = dadb.shell("screencap -p $remotePath")
+              if (capResp.exitCode != 0) {
+                throw IllegalStateException(
+                  "Không chụp được màn hình TV: ${capResp.allOutput.ifBlank { "Lỗi screencap" }}"
+                )
+              }
 
-          BitmapFactory.decodeFile(localFile.absolutePath)
-            ?: throw IllegalStateException("Không giải mã được khung hình màn hình TV.")
+              when (val pullResult = dadb.pull(localFile, remotePath)) {
+                is SyncResult.Success -> Unit
+                is SyncResult.Failure ->
+                  throw IllegalStateException("Không tải được ảnh màn hình TV: ${pullResult.reason}")
+              }
+
+              decodeSampledBitmapFromFile(localFile.absolutePath, maxDimension = 1280)
+                ?: throw IllegalStateException("Không giải mã được khung hình màn hình TV.")
+            }
+          }
         }.also {
           localFile.delete()
         }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
       }
     }
 
+  private fun isPngHeader(bytes: ByteArray): Boolean {
+    return bytes.size >= 8 &&
+      bytes[0] == 0x89.toByte() &&
+      bytes[1] == 0x50.toByte() &&
+      bytes[2] == 0x4E.toByte() &&
+      bytes[3] == 0x47.toByte()
+  }
+
+  private fun computeInSampleSize(width: Int, height: Int, maxDimension: Int): Int {
+    var sample = 1
+    var w = width
+    var h = height
+    while (w > maxDimension || h > maxDimension) {
+      sample *= 2
+      w /= 2
+      h /= 2
+    }
+    return sample.coerceAtLeast(1)
+  }
+
+  private fun decodeSampledBitmapFromBytes(bytes: ByteArray, maxDimension: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val opts =
+      BitmapFactory.Options().apply {
+        inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
+        inPreferredConfig = Bitmap.Config.RGB_565
+      }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+  }
+
+  private fun decodeSampledBitmapFromFile(path: String, maxDimension: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    val opts =
+      BitmapFactory.Options().apply {
+        inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
+        inPreferredConfig = Bitmap.Config.RGB_565
+      }
+    return BitmapFactory.decodeFile(path, opts)
+  }
+
   suspend fun sendTextToTv(rawText: String, pressEnter: Boolean): Result<Unit> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val dadb = requireDadb()
-        val escaped =
-          rawText
-            .replace("\\", "\\\\")
-            .replace("\"", "\\\"")
-            .replace("'", "\\'")
-            .replace(" ", "%s")
-            .replace("&", "\\&")
-            .replace("<", "\\<")
-            .replace(">", "\\>")
-            .replace("(", "\\(")
-            .replace(")", "\\)")
-            .replace(";", "\\;")
-        val resp = dadb.shell("input text \"$escaped\"")
-        if (resp.exitCode != 0) {
-          throw IllegalStateException("Không thể nhập chữ lên TV: ${resp.allOutput}")
-        }
-        if (pressEnter) {
-          dadb.shell("input keyevent 66")
+        withReconnect { dadb ->
+          val escaped =
+            rawText
+              .replace("\\", "\\\\")
+              .replace("\"", "\\\"")
+              .replace("'", "\\'")
+              .replace(" ", "%s")
+              .replace("&", "\\&")
+              .replace("<", "\\<")
+              .replace(">", "\\>")
+              .replace("(", "\\(")
+              .replace(")", "\\)")
+              .replace(";", "\\;")
+          val resp = dadb.shell("input text \"$escaped\"")
+          if (resp.exitCode != 0) {
+            throw IllegalStateException("Không thể nhập chữ lên TV: ${resp.allOutput}")
+          }
+          if (pressEnter) {
+            dadb.shell("input keyevent 66")
+          }
         }
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
     }
@@ -190,40 +322,41 @@ class AdbClientManager(private val context: Context) {
   suspend fun listInstalledApps(): Result<List<TvAppInfo>> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val dadb = requireDadb()
-        val systemSet =
-          dadb
-            .shell("pm list packages -s")
-            .output
-            .lineSequence()
-            .mapNotNull { parsePackageLine(it) }
-            .toSet()
+        withReconnect { dadb ->
+          val systemSet =
+            dadb
+              .shell("pm list packages -s")
+              .output
+              .lineSequence()
+              .mapNotNull { parsePackageLine(it) }
+              .toSet()
 
-        val disabledSet =
-          dadb
-            .shell("pm list packages -d")
-            .output
-            .lineSequence()
-            .mapNotNull { parsePackageLine(it) }
-            .toSet()
+          val disabledSet =
+            dadb
+              .shell("pm list packages -d")
+              .output
+              .lineSequence()
+              .mapNotNull { parsePackageLine(it) }
+              .toSet()
 
-        val allPackages =
-          dadb
-            .shell("pm list packages")
-            .output
-            .lineSequence()
-            .mapNotNull { parsePackageLine(it) }
-            .distinct()
-            .sorted()
-            .toList()
+          val allPackages =
+            dadb
+              .shell("pm list packages")
+              .output
+              .lineSequence()
+              .mapNotNull { parsePackageLine(it) }
+              .distinct()
+              .sorted()
+              .toList()
 
-        allPackages.map { pkg ->
-          TvAppInfo(
-            packageName = pkg,
-            displayName = prettifyPackageName(pkg),
-            isSystem = pkg in systemSet,
-            isEnabled = pkg !in disabledSet,
-          )
+          allPackages.map { pkg ->
+            TvAppInfo(
+              packageName = pkg,
+              displayName = prettifyPackageName(pkg),
+              isSystem = pkg in systemSet,
+              isEnabled = pkg !in disabledSet,
+            )
+          }
         }
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
     }
@@ -369,28 +502,29 @@ class AdbClientManager(private val context: Context) {
   suspend fun listRemoteFiles(remoteDir: String): Result<List<RemoteTvFile>> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val dadb = requireDadb()
-        val cleanDir = remoteDir.trim().trimEnd('/').ifEmpty { "/sdcard/Download" }
-        val resp = dadb.shell("ls -1p \"$cleanDir\"")
-        if (resp.exitCode != 0 && resp.output.isBlank()) {
-          throw IllegalStateException("Không mở được thư mục $cleanDir trên TV")
-        }
-        resp.output
-          .lineSequence()
-          .map { it.trim() }
-          .filter { it.isNotEmpty() && !it.startsWith("ls:") }
-          .map { raw ->
-            val isDir = raw.endsWith("/")
-            val name = raw.removeSuffix("/")
-            RemoteTvFile(
-              name = name,
-              fullPath = "$cleanDir/$name",
-              isDirectory = isDir,
-            )
+        withReconnect { dadb ->
+          val cleanDir = remoteDir.trim().trimEnd('/').ifEmpty { "/sdcard/Download" }
+          val resp = dadb.shell("ls -1p \"$cleanDir\"")
+          if (resp.exitCode != 0 && resp.output.isBlank()) {
+            throw IllegalStateException("Không mở được thư mục $cleanDir trên TV")
           }
-          .sortedWith(compareByDescending<RemoteTvFile> { it.isDirectory }.thenBy { it.name.lowercase() })
-          .take(40)
-          .toList()
+          resp.output
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("ls:") }
+            .map { raw ->
+              val isDir = raw.endsWith("/")
+              val name = raw.removeSuffix("/")
+              RemoteTvFile(
+                name = name,
+                fullPath = "$cleanDir/$name",
+                isDirectory = isDir,
+              )
+            }
+            .sortedWith(compareByDescending<RemoteTvFile> { it.isDirectory }.thenBy { it.name.lowercase() })
+            .take(40)
+            .toList()
+        }
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
     }
 
@@ -402,17 +536,18 @@ class AdbClientManager(private val context: Context) {
       val fileName = remotePath.substringAfterLast('/').ifBlank { "tv_file" }
       val temp = File(context.cacheDir, "pull_${System.currentTimeMillis()}_$fileName")
       runCatching {
-        val dadb = requireDadb()
-        when (val syncResult = dadb.pull(temp, remotePath)) {
-          is SyncResult.Success -> Unit
-          is SyncResult.Failure ->
-            throw IllegalStateException("Tải file từ TV thất bại: ${syncResult.reason}")
-        }
-        context.contentResolver.openOutputStream(destUri)?.use { out ->
-          FileInputStream(temp).use { input -> input.copyTo(out) }
-        } ?: throw IllegalStateException("Không ghi được file vào bộ nhớ điện thoại.")
+        withReconnect { dadb ->
+          when (val syncResult = dadb.pull(temp, remotePath)) {
+            is SyncResult.Success -> Unit
+            is SyncResult.Failure ->
+              throw IllegalStateException("Tải file từ TV thất bại: ${syncResult.reason}")
+          }
+          context.contentResolver.openOutputStream(destUri)?.use { out ->
+            FileInputStream(temp).use { input -> input.copyTo(out) }
+          } ?: throw IllegalStateException("Không ghi được file vào bộ nhớ điện thoại.")
 
-        "Đã tải về \"$fileName\" từ TV!"
+          "Đã tải về \"$fileName\" từ TV!"
+        }
       }.also {
         temp.delete()
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
@@ -421,8 +556,7 @@ class AdbClientManager(private val context: Context) {
   suspend fun executeShell(command: String): Result<AdbShellResponse> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val dadb = requireDadb()
-        dadb.shell(command)
+        withReconnect { dadb -> dadb.shell(command) }
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
     }
 
@@ -453,7 +587,7 @@ class AdbClientManager(private val context: Context) {
               "Không tìm thấy mạng Wi-Fi LAN. Hãy kết nối điện thoại vào cùng Wi-Fi với TV."
             )
 
-        val semaphore = Semaphore(28)
+        val semaphore = Semaphore(32)
         coroutineScope {
           (1..254)
             .map { lastOctet ->
@@ -463,7 +597,7 @@ class AdbClientManager(private val context: Context) {
                   val start = System.currentTimeMillis()
                   try {
                     Socket().use { socket ->
-                      socket.connect(InetSocketAddress(targetIp, port), 280)
+                      socket.connect(InetSocketAddress(targetIp, port), 450)
                       DiscoveredTvDevice(
                         ip = targetIp,
                         port = port,

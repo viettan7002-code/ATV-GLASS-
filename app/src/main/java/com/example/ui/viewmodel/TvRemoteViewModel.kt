@@ -3,6 +3,7 @@ package com.example.ui.viewmodel
 import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
+import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AdbClientManager
@@ -10,12 +11,14 @@ import com.example.data.ApkInstallState
 import com.example.data.AppFilterMode
 import com.example.data.DiscoveredTvDevice
 import com.example.data.FileTransferState
+import com.example.data.LiveMirrorMode
 import com.example.data.RemoteKeyEvent
 import com.example.data.RemoteTvFile
 import com.example.data.SavedTvDevice
 import com.example.data.ShellEntry
 import com.example.data.TvAppInfo
 import com.example.data.TvConnectionState
+import com.example.data.TvLiveMirrorController
 import com.example.data.TvPreferencesRepository
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -66,6 +69,15 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
   private val _isMirroringLive = MutableStateFlow(false)
   val isMirroringLive: StateFlow<Boolean> = _isMirroringLive.asStateFlow()
 
+  private val _liveMirrorMode = MutableStateFlow(LiveMirrorMode.IDLE)
+  val liveMirrorMode: StateFlow<LiveMirrorMode> = _liveMirrorMode.asStateFlow()
+
+  private val _hasRenderedVideoFrame = MutableStateFlow(false)
+  val hasRenderedVideoFrame: StateFlow<Boolean> = _hasRenderedVideoFrame.asStateFlow()
+
+  private val _videoAspectRatio = MutableStateFlow(16f / 9f)
+  val videoAspectRatio: StateFlow<Float> = _videoAspectRatio.asStateFlow()
+
   private val _isCapturingFrame = MutableStateFlow(false)
   val isCapturingFrame: StateFlow<Boolean> = _isCapturingFrame.asStateFlow()
 
@@ -73,6 +85,27 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
   val mirrorError: StateFlow<String?> = _mirrorError.asStateFlow()
 
   private var liveMirrorJob: Job? = null
+
+  private val liveMirrorController =
+    TvLiveMirrorController(
+      adbClient = adbClient,
+      scope = viewModelScope,
+      onVideoSizeChanged = { w, h ->
+        if (w > 0 && h > 0) {
+          _videoAspectRatio.value = (w.toFloat() / h.toFloat()).coerceIn(0.5f, 2.5f)
+        }
+      },
+      onFirstFrameRendered = {
+        _hasRenderedVideoFrame.value = true
+        _isCapturingFrame.value = false
+        _mirrorError.value = null
+      },
+      onFallbackToFrameMode = { _ ->
+        if (_isMirroringLive.value) {
+          startFastFrameMirrorLoop()
+        }
+      },
+    )
 
   // Ứng dụng TV (đã bỏ ô tìm kiếm, chỉ giữ lọc gọn)
   private val _allApps = MutableStateFlow<List<TvAppInfo>>(emptyList())
@@ -123,6 +156,7 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
   val toastMessages = _toastMessages.asSharedFlow()
 
   private var shellIdCounter = 1L
+  private var connectJob: Job? = null
 
   fun connectToTv(ipRaw: String, portRaw: String, customName: String = "") {
     val ip = ipRaw.trim()
@@ -139,32 +173,43 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
       return
     }
 
-    viewModelScope.launch {
-      _connectionState.value = TvConnectionState.Connecting(ip, port)
-      val result = adbClient.connect(ip, port)
-      result.fold(
-        onSuccess = { info ->
-          _connectionState.value = TvConnectionState.Connected(info)
-          val label = customName.trim().ifEmpty { "${info.manufacturer} ${info.model}".trim() }
-          prefsRepo.saveOrUpdateDevice(
-            SavedTvDevice(
-              ip = ip,
-              port = port,
-              name = label,
-              lastConnectedAt = System.currentTimeMillis(),
+    connectJob?.cancel()
+    stopLiveMirroring()
+
+    connectJob =
+      viewModelScope.launch {
+        _connectionState.value = TvConnectionState.Connecting(ip, port)
+        val result = adbClient.connect(ip, port)
+        result.fold(
+          onSuccess = { info ->
+            _connectionState.value = TvConnectionState.Connected(info)
+            val label = customName.trim().ifEmpty { "${info.manufacturer} ${info.model}".trim() }
+            prefsRepo.saveOrUpdateDevice(
+              SavedTvDevice(
+                ip = ip,
+                port = port,
+                name = label,
+                lastConnectedAt = System.currentTimeMillis(),
+              )
             )
-          )
-          _toastMessages.tryEmit("Đã kết nối tới $label ($ip:$port)")
-          loadInstalledApps()
-          loadRemoteFiles(_remoteDir.value)
-        },
-        onFailure = { error ->
-          val msg = error.message ?: "Không thể kết nối tới $ip:$port"
-          val needsAuth = msg.contains("Luôn cho phép", ignoreCase = true)
-          _connectionState.value = TvConnectionState.Error(msg, needsTvAuthorization = needsAuth)
-        },
-      )
-    }
+            _toastMessages.tryEmit("Đã kết nối tới $label ($ip:$port)")
+
+            // Tải tuần tự để tránh nghẽn luồng ADB trên TV cấu hình thấp
+            _isLoadingApps.value = true
+            adbClient.listInstalledApps().onSuccess { _allApps.value = it }
+            _isLoadingApps.value = false
+
+            _isLoadingRemoteFiles.value = true
+            adbClient.listRemoteFiles(_remoteDir.value).onSuccess { _remoteFiles.value = it }
+            _isLoadingRemoteFiles.value = false
+          },
+          onFailure = { error ->
+            val msg = error.message ?: "Không thể kết nối tới $ip:$port"
+            val needsAuth = msg.contains("Luôn cho phép", ignoreCase = true)
+            _connectionState.value = TvConnectionState.Error(msg, needsTvAuthorization = needsAuth)
+          },
+        )
+      }
   }
 
   fun disconnectTv() {
@@ -210,6 +255,14 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
   }
 
   // --- Màn hình TV trực tiếp ---
+  fun attachMirrorSurface(surface: Surface) {
+    liveMirrorController.attachSurface(surface)
+  }
+
+  fun detachMirrorSurface(surface: Surface) {
+    liveMirrorController.detachSurface(surface)
+  }
+
   fun toggleLiveMirroring() {
     if (_isMirroringLive.value) {
       stopLiveMirroring()
@@ -219,27 +272,61 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun startLiveMirroring() {
-    if (_connectionState.value !is TvConnectionState.Connected) return
-    if (liveMirrorJob?.isActive == true) return
+    val connected = _connectionState.value as? TvConnectionState.Connected ?: return
+    if (_isMirroringLive.value) return
+
+    liveMirrorJob?.cancel()
+    liveMirrorJob = null
     _isMirroringLive.value = true
     _mirrorError.value = null
+    _hasRenderedVideoFrame.value = false
+    _isCapturingFrame.value = true
+    if (connected.device.tvHeight > 0) {
+      _videoAspectRatio.value =
+        (connected.device.tvWidth.toFloat() / connected.device.tvHeight.toFloat()).coerceIn(0.5f, 2.5f)
+    }
+    _liveMirrorMode.value = LiveMirrorMode.VIDEO_H264
+    liveMirrorController.start(connected.device.tvWidth, connected.device.tvHeight)
+  }
+
+  private fun startFastFrameMirrorLoop() {
+    if (!_isMirroringLive.value || _connectionState.value !is TvConnectionState.Connected) return
+    if (liveMirrorJob?.isActive == true) return
+    liveMirrorController.stop()
+    _liveMirrorMode.value = LiveMirrorMode.FRAME_STREAM
+    _hasRenderedVideoFrame.value = false
+    _mirrorError.value = null
+
     liveMirrorJob =
       viewModelScope.launch {
-        while (isActive && _isMirroringLive.value) {
-          _isCapturingFrame.value = true
+        var consecutiveErrors = 0
+        while (
+          isActive &&
+            _isMirroringLive.value &&
+            _liveMirrorMode.value == LiveMirrorMode.FRAME_STREAM
+        ) {
+          if (_tvScreenBitmap.value == null) {
+            _isCapturingFrame.value = true
+          }
           adbClient.captureTvScreenBitmap().fold(
             onSuccess = { bmp ->
+              consecutiveErrors = 0
               _tvScreenBitmap.value = bmp
               _mirrorError.value = null
+              _isCapturingFrame.value = false
             },
             onFailure = { err ->
-              _mirrorError.value = err.message ?: "Không đọc được màn hình TV"
-              _isMirroringLive.value = false
+              consecutiveErrors++
+              _isCapturingFrame.value = false
+              if (consecutiveErrors >= 3 || _connectionState.value !is TvConnectionState.Connected) {
+                _mirrorError.value = err.message ?: "Không đọc được màn hình TV"
+                _isMirroringLive.value = false
+                _liveMirrorMode.value = LiveMirrorMode.IDLE
+              }
             },
           )
-          _isCapturingFrame.value = false
           if (_isMirroringLive.value) {
-            delay(750)
+            delay(if (consecutiveErrors > 0) 250L else 40L)
           }
         }
       }
@@ -247,9 +334,12 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
 
   fun stopLiveMirroring() {
     _isMirroringLive.value = false
+    _liveMirrorMode.value = LiveMirrorMode.IDLE
+    _hasRenderedVideoFrame.value = false
+    _isCapturingFrame.value = false
+    liveMirrorController.stop()
     liveMirrorJob?.cancel()
     liveMirrorJob = null
-    _isCapturingFrame.value = false
   }
 
   fun captureSingleFrame() {
