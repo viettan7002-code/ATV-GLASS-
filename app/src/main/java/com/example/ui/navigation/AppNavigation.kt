@@ -375,6 +375,7 @@ fun TvRemoteApp(
                   videoAspectRatio = videoAspectRatio,
                   isCapturingFrame = isCapturingFrame,
                   mirrorError = mirrorError,
+                  openKeyboardEvents = viewModel.openKeyboardEvents,
                   onToggleLiveMirroring = viewModel::toggleLiveMirroring,
                   onStopMirroring = viewModel::stopLiveMirroring,
                   onCaptureSingleFrame = viewModel::captureSingleFrame,
@@ -382,6 +383,7 @@ fun TvRemoteApp(
                   onAttachMirrorSurface = viewModel::attachMirrorSurface,
                   onDetachMirrorSurface = viewModel::detachMirrorSurface,
                   onSendKey = viewModel::sendRemoteKey,
+                  onClearBackgroundApps = viewModel::clearBackgroundApps,
                   onSendText = viewModel::sendTextInput,
                   onGoToConnect = { navigateToTab(ConnectRoute) },
                 )

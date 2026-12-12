@@ -5,20 +5,29 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.speech.RecognizerIntent
 import android.view.Surface
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -33,7 +42,8 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Home
@@ -50,6 +60,7 @@ import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VolumeDown
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -58,24 +69,32 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.data.LiveMirrorMode
 import com.example.data.RemoteKeyEvent
 import com.example.data.TvConnectionState
@@ -83,19 +102,20 @@ import com.example.ui.components.CollapsibleGuideCard
 import com.example.ui.components.FullscreenTvMirrorDialog
 import com.example.ui.components.GlassActionButton
 import com.example.ui.components.GlassCard
-import com.example.ui.components.HelpQuestionButton
 import com.example.ui.components.LiveTvMirrorCard
 import com.example.ui.theme.AccentCyan
-import com.example.ui.theme.AccentIndigo
 import com.example.ui.theme.GlassBorderLight
 import com.example.ui.theme.GlassBorderSoft
 import com.example.ui.theme.GlassFillBase
+import com.example.ui.theme.GlassFillDark
 import com.example.ui.theme.GlassFillElevated
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharedFlow
 
 @Composable
 fun RemoteScreen(
@@ -107,6 +127,7 @@ fun RemoteScreen(
   videoAspectRatio: Float,
   isCapturingFrame: Boolean,
   mirrorError: String?,
+  openKeyboardEvents: SharedFlow<Unit>,
   onToggleLiveMirroring: () -> Unit,
   onStopMirroring: () -> Unit,
   onCaptureSingleFrame: () -> Unit,
@@ -114,6 +135,7 @@ fun RemoteScreen(
   onAttachMirrorSurface: (Surface) -> Unit,
   onDetachMirrorSurface: (Surface) -> Unit,
   onSendKey: (RemoteKeyEvent) -> Unit,
+  onClearBackgroundApps: () -> Unit,
   onSendText: (text: String, pressEnter: Boolean) -> Unit,
   onGoToConnect: () -> Unit,
   modifier: Modifier = Modifier,
@@ -121,11 +143,44 @@ fun RemoteScreen(
   val isConnected = connectionState is TvConnectionState.Connected
   val haptic = LocalHapticFeedback.current
   val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val searchFocusRequester = remember { FocusRequester() }
+
   var tvTextInput by rememberSaveable { mutableStateOf("") }
+  var showQuickKeyboardBar by rememberSaveable { mutableStateOf(false) }
   var showFullscreenMirror by rememberSaveable { mutableStateOf(false) }
+  var showFullscreenKeyboard by rememberSaveable { mutableStateOf(false) }
 
   DisposableEffect(Unit) {
     onDispose { onStopMirroring() }
+  }
+
+  BackHandler(enabled = showQuickKeyboardBar) {
+    showQuickKeyboardBar = false
+    focusManager.clearFocus()
+    keyboardController?.hide()
+  }
+
+  fun openPhoneKeyboardForTv() {
+    if (showFullscreenMirror) {
+      showFullscreenKeyboard = true
+    } else {
+      showQuickKeyboardBar = true
+    }
+  }
+
+  LaunchedEffect(showQuickKeyboardBar) {
+    if (showQuickKeyboardBar) {
+      delay(60)
+      runCatching { searchFocusRequester.requestFocus() }
+      keyboardController?.show()
+    }
+  }
+
+  LaunchedEffect(openKeyboardEvents) {
+    openKeyboardEvents.collect {
+      openPhoneKeyboardForTv()
+    }
   }
 
   fun triggerKey(key: RemoteKeyEvent) {
@@ -169,22 +224,68 @@ fun RemoteScreen(
       liveMirrorMode = liveMirrorMode,
       hasRenderedVideoFrame = hasRenderedVideoFrame,
       videoAspectRatio = videoAspectRatio,
+      showKeyboardInput = showFullscreenKeyboard,
+      onShowKeyboardInputChange = { showFullscreenKeyboard = it },
+      onSendText = onSendText,
       onToggleLiveMirroring = onToggleLiveMirroring,
       onSendScreenTap = onSendScreenTap,
       onAttachSurface = onAttachMirrorSurface,
       onDetachSurface = onDetachMirrorSurface,
-      onDismiss = { showFullscreenMirror = false },
+      onDismiss = {
+        showFullscreenKeyboard = false
+        showFullscreenMirror = false
+      },
     )
   }
 
-  Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-    LazyColumn(
-      modifier = Modifier.fillMaxSize().widthIn(max = 640.dp),
-      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-      verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-      // Màn hình TV trực tiếp ngay đầu trang Remote
-      item {
+  BoxWithConstraints(
+    modifier = modifier.fillMaxSize().imePadding(),
+    contentAlignment = Alignment.TopCenter,
+  ) {
+    val isLandscapeSplit = maxWidth >= 680.dp
+
+    if (isLandscapeSplit) {
+      Row(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Box(modifier = Modifier.weight(1.1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
+          LiveTvMirrorCard(
+            isConnected = isConnected,
+            tvScreenBitmap = tvScreenBitmap,
+            isMirroringLive = isMirroringLive,
+            liveMirrorMode = liveMirrorMode,
+            hasRenderedVideoFrame = hasRenderedVideoFrame,
+            videoAspectRatio = videoAspectRatio,
+            isCapturingFrame = isCapturingFrame,
+            mirrorError = mirrorError,
+            isFullscreenOpen = showFullscreenMirror,
+            maxPreviewHeight = 320.dp,
+            onOpenFullscreen = { showFullscreenMirror = true },
+            onToggleLiveMirroring = onToggleLiveMirroring,
+            onCaptureSingleFrame = onCaptureSingleFrame,
+            onOpenKeyboard = { openPhoneKeyboardForTv() },
+            onSendScreenTap = onSendScreenTap,
+            onAttachSurface = onAttachMirrorSurface,
+            onDetachSurface = onDetachMirrorSurface,
+          )
+        }
+        CompactControlsList(
+          isConnected = isConnected,
+          onTriggerKey = ::triggerKey,
+          onClearBackgroundApps = {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            onClearBackgroundApps()
+          },
+          modifier = Modifier.weight(1f).fillMaxHeight(),
+        )
+      }
+    } else {
+      Column(
+        modifier = Modifier.fillMaxSize().widthIn(max = 600.dp).padding(horizontal = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        // Luôn ghim ô màn hình TV trực tiếp ở trên cùng để không bị che hoặc cuộn mất
         LiveTvMirrorCard(
           isConnected = isConnected,
           tvScreenBitmap = tvScreenBitmap,
@@ -195,437 +296,486 @@ fun RemoteScreen(
           isCapturingFrame = isCapturingFrame,
           mirrorError = mirrorError,
           isFullscreenOpen = showFullscreenMirror,
+          maxPreviewHeight = 195.dp,
           onOpenFullscreen = { showFullscreenMirror = true },
           onToggleLiveMirroring = onToggleLiveMirroring,
           onCaptureSingleFrame = onCaptureSingleFrame,
+          onOpenKeyboard = { openPhoneKeyboardForTv() },
           onSendScreenTap = onSendScreenTap,
           onAttachSurface = onAttachMirrorSurface,
           onDetachSurface = onDetachMirrorSurface,
         )
-      }
 
-      // Hàng phím trên cùng: Nguồn, Cài đặt, Nguồn vào, Tắt tiếng
-      item {
-        GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-          ) {
-            RemoteSmallKey(
-              icon = Icons.Rounded.PowerSettingsNew,
-              label = "Nguồn",
-              tint = StatusError,
-              enabled = isConnected,
-              testTag = "key_power",
-              onClick = { triggerKey(RemoteKeyEvent.POWER) },
-            )
-            RemoteSmallKey(
-              icon = Icons.Rounded.Input,
-              label = "HDMI",
-              tint = AccentCyan,
-              enabled = isConnected,
-              testTag = "key_input",
-              onClick = { triggerKey(RemoteKeyEvent.TV_INPUT) },
-            )
-            RemoteSmallKey(
-              icon = Icons.Rounded.Settings,
-              label = "Cài đặt",
-              tint = TextPrimary,
-              enabled = isConnected,
-              testTag = "key_settings",
-              onClick = { triggerKey(RemoteKeyEvent.SETTINGS) },
-            )
-            RemoteSmallKey(
-              icon = Icons.AutoMirrored.Rounded.VolumeOff,
-              label = "Tắt tiếng",
-              tint = StatusWarning,
-              enabled = isConnected,
-              testTag = "key_mute",
-              onClick = { triggerKey(RemoteKeyEvent.MUTE) },
-            )
-          }
-        }
-      }
-
-      // Cụm D-Pad 5 hướng Liquid Glass
-      item {
-        GlassCard(
-          modifier = Modifier.fillMaxWidth(),
-          highlighted = isConnected,
-          contentPadding = PaddingValues(vertical = 18.dp, horizontal = 16.dp),
-        ) {
-          Box(
-            modifier = Modifier.fillMaxWidth(),
-            contentAlignment = Alignment.Center,
-          ) {
-            Box(
-              modifier =
-                Modifier
-                  .size(230.dp)
-                  .shadow(14.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.5f))
-                  .clip(CircleShape)
-                  .background(
-                    Brush.radialGradient(
-                      colors = listOf(GlassFillElevated, GlassFillBase, Color(0x14000000))
-                    )
-                  )
-                  .border(1.dp, GlassBorderLight, CircleShape),
-              contentAlignment = Alignment.Center,
-            ) {
-              DpadDirectionButton(
-                icon = Icons.Rounded.KeyboardArrowUp,
-                description = "Điều hướng Lên",
-                enabled = isConnected,
-                testTag = "key_dpad_up",
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
-                onClick = { triggerKey(RemoteKeyEvent.DPAD_UP) },
-              )
-              DpadDirectionButton(
-                icon = Icons.Rounded.KeyboardArrowDown,
-                description = "Điều hướng Xuống",
-                enabled = isConnected,
-                testTag = "key_dpad_down",
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
-                onClick = { triggerKey(RemoteKeyEvent.DPAD_DOWN) },
-              )
-              DpadDirectionButton(
-                icon = Icons.Rounded.KeyboardArrowLeft,
-                description = "Điều hướng Trái",
-                enabled = isConnected,
-                testTag = "key_dpad_left",
-                modifier = Modifier.align(Alignment.CenterStart).padding(start = 12.dp),
-                onClick = { triggerKey(RemoteKeyEvent.DPAD_LEFT) },
-              )
-              DpadDirectionButton(
-                icon = Icons.Rounded.KeyboardArrowRight,
-                description = "Điều hướng Phải",
-                enabled = isConnected,
-                testTag = "key_dpad_right",
-                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 12.dp),
-                onClick = { triggerKey(RemoteKeyEvent.DPAD_RIGHT) },
-              )
-
-              Surface(
-                onClick = { triggerKey(RemoteKeyEvent.DPAD_CENTER) },
-                enabled = isConnected,
-                shape = CircleShape,
-                color = if (isConnected) AccentCyan.copy(alpha = 0.25f) else GlassFillBase,
-                border =
-                  BorderStroke(
-                    width = 1.dp,
-                    color = if (isConnected) AccentCyan.copy(alpha = 0.8f) else GlassBorderSoft,
-                  ),
-                modifier = Modifier.size(82.dp).testTag("key_dpad_ok"),
-              ) {
-                Box(contentAlignment = Alignment.Center) {
-                  Text(
-                    text = "OK",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = if (isConnected) TextPrimary else TextMuted,
-                  )
-                }
-              }
-            }
-          }
-
-          Spacer(modifier = Modifier.height(16.dp))
-
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-          ) {
-            RemoteSmallKey(
-              icon = Icons.AutoMirrored.Rounded.ArrowBack,
-              label = "Quay lại",
-              tint = TextPrimary,
-              enabled = isConnected,
-              testTag = "key_back",
-              onClick = { triggerKey(RemoteKeyEvent.BACK) },
-            )
-            RemoteSmallKey(
-              icon = Icons.Rounded.Home,
-              label = "Trang chủ",
-              tint = AccentCyan,
-              enabled = isConnected,
-              testTag = "key_home",
-              onClick = { triggerKey(RemoteKeyEvent.HOME) },
-            )
-            RemoteSmallKey(
-              icon = Icons.Rounded.Mic,
-              label = "Mic",
-              tint = AccentCyan,
-              enabled = isConnected,
-              testTag = "key_mic",
-              onClick = { triggerKey(RemoteKeyEvent.VOICE_ASSIST) },
-            )
-            RemoteSmallKey(
-              icon = Icons.Rounded.Menu,
-              label = "Menu",
-              tint = TextPrimary,
-              enabled = isConnected,
-              testTag = "key_menu",
-              onClick = { triggerKey(RemoteKeyEvent.MENU) },
-            )
-            RemoteSmallKey(
-              icon = Icons.Rounded.Apps,
-              label = "Đa nhiệm",
-              tint = AccentIndigo,
-              enabled = isConnected,
-              testTag = "key_recents",
-              onClick = { triggerKey(RemoteKeyEvent.APP_SWITCH) },
-            )
-          }
-        }
-      }
-
-      // Cụm Âm lượng & Kênh
-      item {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-          GlassCard(modifier = Modifier.weight(1f), contentPadding = PaddingValues(14.dp)) {
-            Text(
-              text = "Âm lượng",
-              style = MaterialTheme.typography.labelMedium,
-              color = TextSecondary,
-              modifier = Modifier.align(Alignment.CenterHorizontally),
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-              GlassActionButton(
-                onClick = { triggerKey(RemoteKeyEvent.VOLUME_DOWN) },
-                enabled = isConnected,
-                shape = CircleShape,
-                modifier = Modifier.size(52.dp).testTag("key_vol_down"),
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.VolumeDown,
-                  contentDescription = "Giảm âm lượng",
-                  tint = TextPrimary,
-                )
-              }
-              GlassActionButton(
-                onClick = { triggerKey(RemoteKeyEvent.VOLUME_UP) },
-                enabled = isConnected,
-                accent = true,
-                shape = CircleShape,
-                modifier = Modifier.size(52.dp).testTag("key_vol_up"),
-              ) {
-                Icon(
-                  imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
-                  contentDescription = "Tăng âm lượng",
-                  tint = AccentCyan,
-                )
-              }
-            }
-          }
-
-          GlassCard(modifier = Modifier.weight(1f), contentPadding = PaddingValues(14.dp)) {
-            Text(
-              text = "Chuyển kênh",
-              style = MaterialTheme.typography.labelMedium,
-              color = TextSecondary,
-              modifier = Modifier.align(Alignment.CenterHorizontally),
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-              GlassActionButton(
-                onClick = { triggerKey(RemoteKeyEvent.CHANNEL_DOWN) },
-                enabled = isConnected,
-                shape = CircleShape,
-                modifier = Modifier.size(52.dp).testTag("key_ch_down"),
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.Remove,
-                  contentDescription = "Kênh trước",
-                  tint = TextPrimary,
-                )
-              }
-              GlassActionButton(
-                onClick = { triggerKey(RemoteKeyEvent.CHANNEL_UP) },
-                enabled = isConnected,
-                accent = true,
-                shape = CircleShape,
-                modifier = Modifier.size(52.dp).testTag("key_ch_up"),
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.Add,
-                  contentDescription = "Kênh tiếp",
-                  tint = AccentCyan,
-                )
-              }
-            }
-          }
-        }
-      }
-
-      // Điều khiển Media
-      item {
-        GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
-          Text(
-            text = "Phát nội dung (Media)",
-            style = MaterialTheme.typography.labelMedium,
-            color = TextSecondary,
-            modifier = Modifier.align(Alignment.CenterHorizontally),
-          )
-          Spacer(modifier = Modifier.height(10.dp))
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-          ) {
-            GlassActionButton(
-              onClick = { triggerKey(RemoteKeyEvent.MEDIA_REWIND) },
-              enabled = isConnected,
-              shape = RoundedCornerShape(16.dp),
-              modifier = Modifier.weight(1f).padding(end = 6.dp).testTag("key_rewind"),
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.FastRewind,
-                contentDescription = "Tua lùi",
-                tint = TextPrimary,
-              )
-            }
-            GlassActionButton(
-              onClick = { triggerKey(RemoteKeyEvent.MEDIA_PLAY_PAUSE) },
-              enabled = isConnected,
-              accent = true,
-              shape = RoundedCornerShape(16.dp),
-              modifier = Modifier.weight(1.3f).padding(horizontal = 4.dp).testTag("key_play_pause"),
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.PlayArrow,
-                contentDescription = "Phát hoặc tạm dừng",
-                tint = AccentCyan,
-              )
-            }
-            GlassActionButton(
-              onClick = { triggerKey(RemoteKeyEvent.MEDIA_FAST_FORWARD) },
-              enabled = isConnected,
-              shape = RoundedCornerShape(16.dp),
-              modifier = Modifier.weight(1f).padding(start = 6.dp).testTag("key_fast_forward"),
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.FastForward,
-                contentDescription = "Tua tới",
-                tint = TextPrimary,
-              )
-            }
-          }
-        }
-      }
-
-      // Gửi văn bản lên TV
-      item {
-        GlassCard(modifier = Modifier.fillMaxWidth()) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Text(
-              text = "Nhập chữ nhanh lên TV",
-              style = MaterialTheme.typography.titleMedium,
-            )
-            HelpQuestionButton(
-              title = "Gửi văn bản từ điện thoại lên TV",
-              steps =
-                listOf(
-                  "Trên TV, di chuyển con trỏ vào ô tìm kiếm (ví dụ YouTube, CH Play hoặc trình duyệt).",
-                  "Nhập nội dung vào ô bên dưới trên điện thoại rồi bấm Gửi. Hệ thống sẽ đẩy chuỗi chữ sang TV và tự bấm Enter.",
-                ),
-              safetyNote =
-                "Lưu ý: Giao thức ADB input text hỗ trợ tốt nhất chữ không dấu và ký tự ASCII.",
-              testTag = "help_remote_text_button",
-            )
-          }
-          Spacer(modifier = Modifier.height(10.dp))
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            OutlinedTextField(
-              value = tvTextInput,
-              onValueChange = { tvTextInput = it },
-              placeholder = { Text("Nhập tên phim, bài hát...", color = TextMuted) },
-              singleLine = true,
-              enabled = isConnected,
-              keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-              keyboardActions =
-                KeyboardActions(
-                  onSend = {
-                    focusManager.clearFocus()
-                    onSendText(tvTextInput, true)
-                    tvTextInput = ""
-                  }
-                ),
-              shape = RoundedCornerShape(16.dp),
-              colors =
-                OutlinedTextFieldDefaults.colors(
-                  focusedBorderColor = AccentCyan,
-                  unfocusedBorderColor = GlassBorderLight,
-                  focusedContainerColor = GlassFillBase,
-                  unfocusedContainerColor = GlassFillBase,
-                  focusedTextColor = TextPrimary,
-                  unfocusedTextColor = TextPrimary,
-                ),
-              modifier = Modifier.weight(1f).testTag("remote_text_input"),
-            )
-            GlassActionButton(
-              onClick = { launchPhoneVoiceInput() },
-              enabled = isConnected,
-              accent = true,
-              modifier = Modifier.height(54.dp).testTag("remote_voice_input_button"),
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.Mic,
-                contentDescription = "Nói bằng micro điện thoại để gửi lên TV",
-                tint = AccentCyan,
-              )
-            }
-            GlassActionButton(
-              onClick = {
-                focusManager.clearFocus()
-                onSendText(tvTextInput, true)
-                tvTextInput = ""
-              },
-              enabled = isConnected && tvTextInput.isNotBlank(),
-              accent = true,
-              modifier = Modifier.height(54.dp).testTag("remote_send_text_button"),
-            ) {
-              Icon(
-                imageVector = Icons.AutoMirrored.Rounded.Send,
-                contentDescription = "Gửi chữ lên TV",
-                tint = AccentCyan,
-              )
-            }
-          }
-        }
-      }
-
-      item {
-        CollapsibleGuideCard(
-          title = "Hướng dẫn dùng Remote & Màn hình TV",
-          summary = "Cách điều khiển nút bấm và chạm trực tiếp lên ảnh màn hình TV",
-          steps =
-            listOf(
-              "Dùng 'Mở màn hình TV' ở trên cùng để quan sát giao diện TV theo thời gian thực và chạm trực tiếp vào vị trí bất kỳ trên ảnh.",
-              "Dùng cụm D-Pad 5 hướng, phím Âm lượng, Kênh và Media để điều khiển như remote gốc.",
-            ),
-          safetyNote =
-            "Nếu bấm Nguồn tắt hẳn TV khiến Wi-Fi bị ngắt, bạn sẽ cần bật lại TV bằng remote vật lý.",
+        CompactControlsList(
+          isConnected = isConnected,
+          onTriggerKey = ::triggerKey,
+          onClearBackgroundApps = {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            onClearBackgroundApps()
+          },
+          modifier = Modifier.weight(1f).fillMaxWidth(),
         )
       }
+    }
 
-      item { Spacer(modifier = Modifier.height(12.dp)) }
+    // Thanh gõ bàn phím nổi chỉ bật lên khi chạm ô tìm kiếm trên TV hoặc nhấn biểu tượng Bàn phím
+    AnimatedVisibility(
+      visible = showQuickKeyboardBar && !showFullscreenMirror,
+      enter = slideInVertically { it } + fadeIn(),
+      exit = slideOutVertically { it } + fadeOut(),
+      modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+      Row(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .widthIn(max = 600.dp)
+            .shadow(16.dp, RoundedCornerShape(22.dp), ambientColor = Color.Black.copy(alpha = 0.6f))
+            .clip(RoundedCornerShape(22.dp))
+            .background(GlassFillDark.copy(alpha = 0.94f))
+            .border(1.dp, AccentCyan.copy(alpha = 0.65f), RoundedCornerShape(22.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        OutlinedTextField(
+          value = tvTextInput,
+          onValueChange = { tvTextInput = it },
+          placeholder = { Text("Gõ chữ gửi lên TV...", color = TextMuted) },
+          singleLine = true,
+          enabled = isConnected,
+          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+          keyboardActions =
+            KeyboardActions(
+              onSend = {
+                if (tvTextInput.isNotBlank()) {
+                  onSendText(tvTextInput, true)
+                  tvTextInput = ""
+                }
+                showQuickKeyboardBar = false
+                focusManager.clearFocus()
+                keyboardController?.hide()
+              }
+            ),
+          shape = RoundedCornerShape(14.dp),
+          colors =
+            OutlinedTextFieldDefaults.colors(
+              focusedBorderColor = AccentCyan,
+              unfocusedBorderColor = GlassBorderLight,
+              focusedContainerColor = GlassFillBase,
+              unfocusedContainerColor = GlassFillBase,
+              focusedTextColor = TextPrimary,
+              unfocusedTextColor = TextPrimary,
+            ),
+          modifier =
+            Modifier
+              .weight(1f)
+              .focusRequester(searchFocusRequester)
+              .testTag("remote_text_input"),
+        )
+        GlassActionButton(
+          onClick = ::launchPhoneVoiceInput,
+          enabled = isConnected,
+          accent = true,
+          contentPadding = PaddingValues(0.dp),
+          modifier = Modifier.size(48.dp).testTag("remote_voice_input_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Mic,
+            contentDescription = "Nói bằng micro điện thoại",
+            tint = AccentCyan,
+          )
+        }
+        GlassActionButton(
+          onClick = {
+            if (tvTextInput.isNotBlank()) {
+              onSendText(tvTextInput, true)
+              tvTextInput = ""
+            }
+            showQuickKeyboardBar = false
+            focusManager.clearFocus()
+            keyboardController?.hide()
+          },
+          enabled = isConnected && tvTextInput.isNotBlank(),
+          accent = true,
+          contentPadding = PaddingValues(0.dp),
+          modifier = Modifier.size(48.dp).testTag("remote_send_text_button"),
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Rounded.Send,
+            contentDescription = "Gửi chữ lên TV",
+            tint = AccentCyan,
+          )
+        }
+        IconButton(
+          onClick = {
+            showQuickKeyboardBar = false
+            focusManager.clearFocus()
+            keyboardController?.hide()
+          },
+          modifier = Modifier.size(42.dp).testTag("close_quick_keyboard_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Close,
+            contentDescription = "Đóng bàn phím",
+            tint = TextSecondary,
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun CompactControlsList(
+  isConnected: Boolean,
+  onTriggerKey: (RemoteKeyEvent) -> Unit,
+  onClearBackgroundApps: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  LazyColumn(
+    modifier = modifier,
+    contentPadding = PaddingValues(bottom = 12.dp),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    // 1. Khung nút nguồn + nút Xóa đa nhiệm nền
+    item {
+      GlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          RemoteCompactKey(
+            icon = Icons.Rounded.PowerSettingsNew,
+            label = "Nguồn",
+            tint = StatusError,
+            enabled = isConnected,
+            testTag = "key_power",
+            modifier = Modifier.weight(1f),
+            onClick = { onTriggerKey(RemoteKeyEvent.POWER) },
+          )
+          RemoteCompactKey(
+            icon = Icons.Rounded.Input,
+            label = "HDMI",
+            tint = AccentCyan,
+            enabled = isConnected,
+            testTag = "key_input",
+            modifier = Modifier.weight(1f),
+            onClick = { onTriggerKey(RemoteKeyEvent.TV_INPUT) },
+          )
+          RemoteCompactKey(
+            icon = Icons.Rounded.Settings,
+            label = "Cài đặt",
+            tint = TextPrimary,
+            enabled = isConnected,
+            testTag = "key_settings",
+            modifier = Modifier.weight(1f),
+            onClick = { onTriggerKey(RemoteKeyEvent.SETTINGS) },
+          )
+          RemoteCompactKey(
+            icon = Icons.AutoMirrored.Rounded.VolumeOff,
+            label = "Tắt tiếng",
+            tint = StatusWarning,
+            enabled = isConnected,
+            testTag = "key_mute",
+            modifier = Modifier.weight(1f),
+            onClick = { onTriggerKey(RemoteKeyEvent.MUTE) },
+          )
+          RemoteCompactKey(
+            icon = Icons.Rounded.CleaningServices,
+            label = "Xóa nền",
+            contentDesc = "Xóa đa nhiệm và giải phóng RAM nền trên TV",
+            tint = AccentCyan,
+            enabled = isConnected,
+            testTag = "key_clear_recents",
+            modifier = Modifier.weight(1f),
+            onClick = onClearBackgroundApps,
+          )
+        }
+      }
+    }
+
+    // 2. Cụm điều hướng gọn: Âm lượng (Trái) + D-Pad (Giữa) + Kênh (Phải) + 4 nút chính
+    item {
+      GlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        highlighted = isConnected,
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          // Cột Âm lượng bên trái
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            GlassActionButton(
+              onClick = { onTriggerKey(RemoteKeyEvent.VOLUME_UP) },
+              enabled = isConnected,
+              accent = true,
+              shape = CircleShape,
+              contentPadding = PaddingValues(0.dp),
+              modifier = Modifier.size(48.dp).testTag("key_vol_up"),
+            ) {
+              Icon(
+                imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                contentDescription = "Tăng âm lượng",
+                tint = AccentCyan,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+            Text(
+              text = "Âm",
+              style = MaterialTheme.typography.labelSmall,
+              color = TextSecondary,
+            )
+            GlassActionButton(
+              onClick = { onTriggerKey(RemoteKeyEvent.VOLUME_DOWN) },
+              enabled = isConnected,
+              shape = CircleShape,
+              contentPadding = PaddingValues(0.dp),
+              modifier = Modifier.size(48.dp).testTag("key_vol_down"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.VolumeDown,
+                contentDescription = "Giảm âm lượng",
+                tint = TextPrimary,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+          }
+
+          // D-Pad 5 hướng gọn ở giữa
+          Box(
+            modifier =
+              Modifier
+                .size(164.dp)
+                .shadow(10.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.45f))
+                .clip(CircleShape)
+                .background(
+                  Brush.radialGradient(
+                    colors = listOf(GlassFillElevated, GlassFillBase, Color(0x14000000))
+                  )
+                )
+                .border(1.dp, GlassBorderLight, CircleShape),
+            contentAlignment = Alignment.Center,
+          ) {
+            DpadDirectionButton(
+              icon = Icons.Rounded.KeyboardArrowUp,
+              description = "Điều hướng Lên",
+              enabled = isConnected,
+              testTag = "key_dpad_up",
+              modifier = Modifier.align(Alignment.TopCenter).padding(top = 4.dp),
+              onClick = { onTriggerKey(RemoteKeyEvent.DPAD_UP) },
+            )
+            DpadDirectionButton(
+              icon = Icons.Rounded.KeyboardArrowDown,
+              description = "Điều hướng Xuống",
+              enabled = isConnected,
+              testTag = "key_dpad_down",
+              modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp),
+              onClick = { onTriggerKey(RemoteKeyEvent.DPAD_DOWN) },
+            )
+            DpadDirectionButton(
+              icon = Icons.Rounded.KeyboardArrowLeft,
+              description = "Điều hướng Trái",
+              enabled = isConnected,
+              testTag = "key_dpad_left",
+              modifier = Modifier.align(Alignment.CenterStart).padding(start = 4.dp),
+              onClick = { onTriggerKey(RemoteKeyEvent.DPAD_LEFT) },
+            )
+            DpadDirectionButton(
+              icon = Icons.Rounded.KeyboardArrowRight,
+              description = "Điều hướng Phải",
+              enabled = isConnected,
+              testTag = "key_dpad_right",
+              modifier = Modifier.align(Alignment.CenterEnd).padding(end = 4.dp),
+              onClick = { onTriggerKey(RemoteKeyEvent.DPAD_RIGHT) },
+            )
+
+            Surface(
+              onClick = { onTriggerKey(RemoteKeyEvent.DPAD_CENTER) },
+              enabled = isConnected,
+              shape = CircleShape,
+              color = if (isConnected) AccentCyan.copy(alpha = 0.25f) else GlassFillBase,
+              border =
+                BorderStroke(
+                  width = 1.dp,
+                  color = if (isConnected) AccentCyan.copy(alpha = 0.8f) else GlassBorderSoft,
+                ),
+              modifier = Modifier.size(58.dp).testTag("key_dpad_ok"),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Text(
+                  text = "OK",
+                  style = MaterialTheme.typography.titleMedium,
+                  fontWeight = FontWeight.Bold,
+                  color = if (isConnected) TextPrimary else TextMuted,
+                )
+              }
+            }
+          }
+
+          // Cột Chuyển kênh bên phải
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            GlassActionButton(
+              onClick = { onTriggerKey(RemoteKeyEvent.CHANNEL_UP) },
+              enabled = isConnected,
+              accent = true,
+              shape = CircleShape,
+              contentPadding = PaddingValues(0.dp),
+              modifier = Modifier.size(48.dp).testTag("key_ch_up"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = "Kênh tiếp",
+                tint = AccentCyan,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+            Text(
+              text = "Kênh",
+              style = MaterialTheme.typography.labelSmall,
+              color = TextSecondary,
+            )
+            GlassActionButton(
+              onClick = { onTriggerKey(RemoteKeyEvent.CHANNEL_DOWN) },
+              enabled = isConnected,
+              shape = CircleShape,
+              contentPadding = PaddingValues(0.dp),
+              modifier = Modifier.size(48.dp).testTag("key_ch_down"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Remove,
+                contentDescription = "Kênh trước",
+                tint = TextPrimary,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+          }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceEvenly,
+        ) {
+          RemoteCompactKey(
+            icon = Icons.AutoMirrored.Rounded.ArrowBack,
+            label = "Quay lại",
+            tint = TextPrimary,
+            enabled = isConnected,
+            testTag = "key_back",
+            modifier = Modifier.weight(1f),
+            onClick = { onTriggerKey(RemoteKeyEvent.BACK) },
+          )
+          RemoteCompactKey(
+            icon = Icons.Rounded.Home,
+            label = "Trang chủ",
+            tint = AccentCyan,
+            enabled = isConnected,
+            testTag = "key_home",
+            modifier = Modifier.weight(1f),
+            onClick = { onTriggerKey(RemoteKeyEvent.HOME) },
+          )
+          RemoteCompactKey(
+            icon = Icons.Rounded.Mic,
+            label = "Mic",
+            tint = AccentCyan,
+            enabled = isConnected,
+            testTag = "key_mic",
+            modifier = Modifier.weight(1f),
+            onClick = { onTriggerKey(RemoteKeyEvent.VOICE_ASSIST) },
+          )
+          RemoteCompactKey(
+            icon = Icons.Rounded.Menu,
+            label = "Menu",
+            tint = TextPrimary,
+            enabled = isConnected,
+            testTag = "key_menu",
+            modifier = Modifier.weight(1f),
+            onClick = { onTriggerKey(RemoteKeyEvent.MENU) },
+          )
+        }
+      }
+    }
+
+    // 3. Thanh Media gọn
+    item {
+      GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(10.dp)) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          GlassActionButton(
+            onClick = { onTriggerKey(RemoteKeyEvent.MEDIA_REWIND) },
+            enabled = isConnected,
+            shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(vertical = 8.dp),
+            modifier = Modifier.weight(1f).testTag("key_rewind"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.FastRewind,
+              contentDescription = "Tua lùi",
+              tint = TextPrimary,
+              modifier = Modifier.size(20.dp),
+            )
+          }
+          GlassActionButton(
+            onClick = { onTriggerKey(RemoteKeyEvent.MEDIA_PLAY_PAUSE) },
+            enabled = isConnected,
+            accent = true,
+            shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(vertical = 8.dp),
+            modifier = Modifier.weight(1.3f).testTag("key_play_pause"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.PlayArrow,
+              contentDescription = "Phát hoặc tạm dừng",
+              tint = AccentCyan,
+              modifier = Modifier.size(22.dp),
+            )
+          }
+          GlassActionButton(
+            onClick = { onTriggerKey(RemoteKeyEvent.MEDIA_FAST_FORWARD) },
+            enabled = isConnected,
+            shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(vertical = 8.dp),
+            modifier = Modifier.weight(1f).testTag("key_fast_forward"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.FastForward,
+              contentDescription = "Tua tới",
+              tint = TextPrimary,
+              modifier = Modifier.size(20.dp),
+            )
+          }
+        }
+      }
+    }
+
+    item {
+      CollapsibleGuideCard(
+        title = "Hướng dẫn dùng Remote & Màn hình TV",
+        summary = "Mẹo xóa đa nhiệm và bật bàn phím nhanh",
+        steps =
+          listOf(
+            "Nhấn 'Xóa nền' ở khung nút nguồn để đóng các ứng dụng chạy ngầm và giải phóng RAM cho TV.",
+            "Chạm trúng ô tìm kiếm trên màn hình TV (hoặc nhấn biểu tượng bàn phím góc trên) để bật thẳng bàn phím điện thoại lên gõ.",
+          ),
+        safetyNote =
+          "Nếu bấm Nguồn tắt hẳn TV khiến Wi-Fi bị ngắt, bạn sẽ cần bật lại TV bằng remote vật lý.",
+      )
     }
   }
 }
@@ -644,53 +794,59 @@ private fun DpadDirectionButton(
     enabled = enabled,
     shape = CircleShape,
     color = Color.Transparent,
-    modifier = modifier.minimumInteractiveComponentSize().size(52.dp).testTag(testTag),
+    modifier = modifier.minimumInteractiveComponentSize().size(48.dp).testTag(testTag),
   ) {
     Box(contentAlignment = Alignment.Center) {
       Icon(
         imageVector = icon,
         contentDescription = description,
         tint = if (enabled) TextPrimary else TextMuted,
-        modifier = Modifier.size(34.dp),
+        modifier = Modifier.size(28.dp),
       )
     }
   }
 }
 
 @Composable
-private fun RemoteSmallKey(
+private fun RemoteCompactKey(
   icon: ImageVector,
   label: String,
   tint: Color,
   enabled: Boolean,
   testTag: String,
+  modifier: Modifier = Modifier,
+  contentDesc: String = label,
   onClick: () -> Unit,
 ) {
   Column(
+    modifier = modifier,
     horizontalAlignment = Alignment.CenterHorizontally,
-    verticalArrangement = Arrangement.spacedBy(6.dp),
+    verticalArrangement = Arrangement.spacedBy(3.dp),
   ) {
     Surface(
       onClick = onClick,
       enabled = enabled,
-      shape = RoundedCornerShape(18.dp),
+      shape = RoundedCornerShape(14.dp),
       color = GlassFillElevated,
       border = BorderStroke(1.dp, GlassBorderLight),
-      modifier = Modifier.size(50.dp).testTag(testTag),
+      modifier = Modifier.size(46.dp).minimumInteractiveComponentSize().testTag(testTag),
     ) {
       Box(contentAlignment = Alignment.Center) {
         Icon(
           imageVector = icon,
-          contentDescription = label,
+          contentDescription = contentDesc,
           tint = if (enabled) tint else TextMuted,
-          modifier = Modifier.size(23.dp),
+          modifier = Modifier.size(20.dp),
         )
       }
     }
     Text(
       text = label,
-      style = MaterialTheme.typography.labelMedium,
+      style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
       color = if (enabled) TextSecondary else TextMuted,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      textAlign = TextAlign.Center,
     )
   }
 }

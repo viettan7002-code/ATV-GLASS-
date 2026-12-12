@@ -19,14 +19,20 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -34,9 +40,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,12 +54,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -59,6 +73,7 @@ import com.example.data.LiveMirrorMode
 import com.example.ui.theme.AccentCyan
 import com.example.ui.theme.BgObsidianTop
 import com.example.ui.theme.GlassBorderLight
+import com.example.ui.theme.GlassFillBase
 import com.example.ui.theme.GlassFillDark
 import com.example.ui.theme.StatusConnected
 import com.example.ui.theme.StatusError
@@ -77,9 +92,11 @@ fun LiveTvMirrorCard(
   isCapturingFrame: Boolean,
   mirrorError: String?,
   isFullscreenOpen: Boolean,
+  maxPreviewHeight: Dp = 205.dp,
   onOpenFullscreen: () -> Unit,
   onToggleLiveMirroring: () -> Unit,
   onCaptureSingleFrame: () -> Unit,
+  onOpenKeyboard: () -> Unit,
   onSendScreenTap: (normalizedX: Float, normalizedY: Float) -> Unit,
   onAttachSurface: (Surface) -> Unit,
   onDetachSurface: (Surface) -> Unit,
@@ -92,11 +109,11 @@ fun LiveTvMirrorCard(
   val statusSubtitle =
     when {
       isMirroringLive && liveMirrorMode == LiveMirrorMode.VIDEO_H264 && hasRenderedVideoFrame ->
-        "Đang phát video trực tiếp mượt • Chạm để bấm"
+        "Video trực tiếp HD • Chạm lên TV để bấm"
       isMirroringLive && liveMirrorMode == LiveMirrorMode.VIDEO_H264 ->
-        "Đang kết nối luồng video từ TV..."
+        "Đang kết nối luồng video HD từ TV..."
       isMirroringLive && liveMirrorMode == LiveMirrorMode.FRAME_STREAM ->
-        "Đang cập nhật trực tiếp (Khung hình nhanh) • Chạm để bấm"
+        "Khung hình nhanh HD • Chạm lên TV để bấm"
       mirrorError != null -> mirrorError
       else -> "Xem và chạm trực tiếp lên màn hình TV"
     }
@@ -104,7 +121,7 @@ fun LiveTvMirrorCard(
   GlassCard(
     highlighted = isMirroringLive,
     modifier = modifier.fillMaxWidth(),
-    contentPadding = PaddingValues(14.dp),
+    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
   ) {
     Row(
       modifier = Modifier.fillMaxWidth(),
@@ -125,34 +142,50 @@ fun LiveTvMirrorCard(
               mirrorError != null -> StatusError
               else -> AccentCyan
             },
+          modifier = Modifier.size(20.dp),
         )
         Column {
           Text(
             text = "Màn hình TV trực tiếp",
-            style = MaterialTheme.typography.titleMedium,
+            style = MaterialTheme.typography.titleSmall,
           )
           Text(
             text = statusSubtitle,
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelSmall,
             color =
               when {
                 isMirroringLive -> StatusConnected
                 mirrorError != null -> StatusError
                 else -> TextMuted
               },
+            maxLines = 1,
           )
         }
       }
       Row(verticalAlignment = Alignment.CenterVertically) {
+        if (isConnected) {
+          IconButton(
+            onClick = onOpenKeyboard,
+            modifier = Modifier.size(40.dp).testTag("live_open_keyboard_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Keyboard,
+              contentDescription = "Bật bàn phím nhập chữ lên TV",
+              tint = AccentCyan,
+              modifier = Modifier.size(20.dp),
+            )
+          }
+        }
         if (canFullscreen) {
           IconButton(
             onClick = onOpenFullscreen,
-            modifier = Modifier.testTag("fullscreen_tv_screen_button"),
+            modifier = Modifier.size(40.dp).testTag("fullscreen_tv_screen_button"),
           ) {
             Icon(
               imageVector = Icons.Rounded.Fullscreen,
               contentDescription = "Phóng to màn hình TV",
               tint = TextPrimary,
+              modifier = Modifier.size(20.dp),
             )
           }
         }
@@ -160,9 +193,9 @@ fun LiveTvMirrorCard(
           title = "Mở màn hình TV trực tiếp",
           steps =
             listOf(
-              "Nhấn 'Mở màn hình TV' để truyền luồng hình ảnh chuyển động trực tiếp từ Android TV về điện thoại qua Wi-Fi.",
-              "Bạn có thể chạm trực tiếp vào bất kỳ nút hoặc ứng dụng nào trên màn hình TV để nhấn (input tap) ngay lập tức.",
-              "Nếu TV không hỗ trợ truyền video H.264, ứng dụng sẽ tự động chuyển sang chế độ khung hình liên tục.",
+              "Nhấn 'Mở màn hình TV' để truyền luồng hình ảnh chuyển động HD trực tiếp từ TV về điện thoại.",
+              "Chạm trực tiếp vào bất kỳ nút hoặc ô tìm kiếm nào trên TV để thao tác; khi chạm trúng ô tìm kiếm, bàn phím điện thoại sẽ tự bật lên.",
+              "Nhấn biểu tượng bàn phím hoặc phóng to ở góc trên để gõ chữ nhanh hoặc xem toàn màn hình.",
             ),
           safetyNote =
             "Một số ứng dụng bản quyền (như Netflix, K+, DRM) có thể bảo mật hiển thị màn hình đen khi truyền qua ADB.",
@@ -171,85 +204,92 @@ fun LiveTvMirrorCard(
       }
     }
 
-    Spacer(modifier = Modifier.height(10.dp))
+    Spacer(modifier = Modifier.height(6.dp))
 
     val safeAspect = videoAspectRatio.coerceIn(0.5f, 2.5f)
     Box(
       modifier =
         Modifier
           .fillMaxWidth()
-          .aspectRatio(safeAspect)
-          .clip(RoundedCornerShape(18.dp))
-          .background(GlassFillDark)
-          .border(1.dp, GlassBorderLight, RoundedCornerShape(18.dp)),
+          .heightIn(max = maxPreviewHeight),
       contentAlignment = Alignment.Center,
     ) {
-      if (isMirroringLive && liveMirrorMode == LiveMirrorMode.VIDEO_H264 && !isFullscreenOpen) {
-        LiveTvTextureSurface(
-          isVisible = hasRenderedVideoFrame,
-          onAttachSurface = onAttachSurface,
-          onDetachSurface = onDetachSurface,
-          onTap = { nx, ny ->
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-            onSendScreenTap(nx, ny)
-          },
-          modifier = Modifier.fillMaxSize().testTag("tv_live_video_surface"),
-        )
-      }
-      if (tvScreenBitmap != null && (!isMirroringLive || liveMirrorMode != LiveMirrorMode.VIDEO_H264 || !hasRenderedVideoFrame)) {
-        InteractiveTvScreenImage(
-          bitmap = tvScreenBitmap,
-          onTap = { nx, ny ->
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-            onSendScreenTap(nx, ny)
-          },
-          modifier = Modifier.fillMaxSize().testTag("tv_live_screen_canvas"),
-        )
-      }
-
-      val showLoadingOverlay =
-        (isCapturingFrame && tvScreenBitmap == null && !hasRenderedVideoFrame) ||
-          (isMirroringLive && liveMirrorMode == LiveMirrorMode.VIDEO_H264 && !hasRenderedVideoFrame && tvScreenBitmap == null)
-
-      if (showLoadingOverlay) {
-        Column(
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-          modifier = Modifier.padding(16.dp),
-        ) {
-          CircularProgressIndicator(
-            modifier = Modifier.size(28.dp),
-            color = AccentCyan,
-            strokeWidth = 2.5.dp,
-          )
-          Text(
-            text = "Đang tải luồng trực tiếp từ TV...",
-            style = MaterialTheme.typography.bodyMedium,
-            color = TextSecondary,
+      Box(
+        modifier =
+          Modifier
+            .aspectRatio(safeAspect, matchHeightConstraintsFirst = true)
+            .clip(RoundedCornerShape(16.dp))
+            .background(GlassFillDark)
+            .border(1.dp, GlassBorderLight, RoundedCornerShape(16.dp)),
+        contentAlignment = Alignment.Center,
+      ) {
+        if (isMirroringLive && liveMirrorMode == LiveMirrorMode.VIDEO_H264 && !isFullscreenOpen) {
+          LiveTvTextureSurface(
+            isVisible = hasRenderedVideoFrame,
+            onAttachSurface = onAttachSurface,
+            onDetachSurface = onDetachSurface,
+            onTap = { nx, ny ->
+              haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+              onSendScreenTap(nx, ny)
+            },
+            modifier = Modifier.fillMaxSize().testTag("tv_live_video_surface"),
           )
         }
-      } else if (!isMirroringLive && tvScreenBitmap == null) {
-        Column(
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-          modifier = Modifier.padding(16.dp),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.LiveTv,
-            contentDescription = null,
-            tint = TextMuted,
-            modifier = Modifier.size(34.dp),
+        if (tvScreenBitmap != null && (!isMirroringLive || liveMirrorMode != LiveMirrorMode.VIDEO_H264 || !hasRenderedVideoFrame)) {
+          InteractiveTvScreenImage(
+            bitmap = tvScreenBitmap,
+            onTap = { nx, ny ->
+              haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+              onSendScreenTap(nx, ny)
+            },
+            modifier = Modifier.fillMaxSize().testTag("tv_live_screen_canvas"),
           )
-          Text(
-            text = mirrorError ?: "Nhấn 'Mở màn hình TV' để xem trực tiếp tại đây",
-            style = MaterialTheme.typography.bodyMedium,
-            color = if (mirrorError != null) StatusError else TextMuted,
-          )
+        }
+
+        val showLoadingOverlay =
+          (isCapturingFrame && tvScreenBitmap == null && !hasRenderedVideoFrame) ||
+            (isMirroringLive && liveMirrorMode == LiveMirrorMode.VIDEO_H264 && !hasRenderedVideoFrame && tvScreenBitmap == null)
+
+        if (showLoadingOverlay) {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(12.dp),
+          ) {
+            CircularProgressIndicator(
+              modifier = Modifier.size(24.dp),
+              color = AccentCyan,
+              strokeWidth = 2.5.dp,
+            )
+            Text(
+              text = "Đang tải luồng trực tiếp từ TV...",
+              style = MaterialTheme.typography.bodySmall,
+              color = TextSecondary,
+            )
+          }
+        } else if (!isMirroringLive && tvScreenBitmap == null) {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(12.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.LiveTv,
+              contentDescription = null,
+              tint = TextMuted,
+              modifier = Modifier.size(28.dp),
+            )
+            Text(
+              text = mirrorError ?: "Nhấn 'Mở màn hình TV' để xem trực tiếp tại đây",
+              style = MaterialTheme.typography.bodySmall,
+              color = if (mirrorError != null) StatusError else TextMuted,
+            )
+          }
         }
       }
     }
 
-    Spacer(modifier = Modifier.height(10.dp))
+    Spacer(modifier = Modifier.height(8.dp))
 
     Row(
       modifier = Modifier.fillMaxWidth(),
@@ -260,7 +300,7 @@ fun LiveTvMirrorCard(
         enabled = isConnected,
         accent = !isMirroringLive,
         danger = isMirroringLive,
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
         modifier = Modifier.weight(1.4f).testTag("toggle_live_tv_screen_button"),
       ) {
         Row(
@@ -283,12 +323,12 @@ fun LiveTvMirrorCard(
       GlassActionButton(
         onClick = onCaptureSingleFrame,
         enabled = isConnected && !isCapturingFrame && !isMirroringLive,
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
         modifier = Modifier.weight(1f).testTag("capture_tv_frame_button"),
       ) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
           Icon(
             imageVector = Icons.Rounded.CameraAlt,
@@ -314,6 +354,9 @@ fun FullscreenTvMirrorDialog(
   liveMirrorMode: LiveMirrorMode,
   hasRenderedVideoFrame: Boolean,
   videoAspectRatio: Float,
+  showKeyboardInput: Boolean,
+  onShowKeyboardInputChange: (Boolean) -> Unit,
+  onSendText: (text: String, pressEnter: Boolean) -> Unit,
   onToggleLiveMirroring: () -> Unit,
   onSendScreenTap: (normalizedX: Float, normalizedY: Float) -> Unit,
   onAttachSurface: (Surface) -> Unit,
@@ -321,14 +364,24 @@ fun FullscreenTvMirrorDialog(
   onDismiss: () -> Unit,
 ) {
   val haptic = LocalHapticFeedback.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val inputFocusRequester = remember { FocusRequester() }
+  var fullscreenText by remember { mutableStateOf("") }
   val safeAspect = videoAspectRatio.coerceIn(0.5f, 2.5f)
+
+  LaunchedEffect(showKeyboardInput) {
+    if (showKeyboardInput) {
+      inputFocusRequester.requestFocus()
+      keyboardController?.show()
+    }
+  }
 
   Dialog(
     onDismissRequest = onDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),
   ) {
     Box(
-      modifier = Modifier.fillMaxSize().background(BgObsidianTop),
+      modifier = Modifier.fillMaxSize().background(BgObsidianTop).imePadding(),
       contentAlignment = Alignment.Center,
     ) {
       BoxWithConstraints(
@@ -381,6 +434,13 @@ fun FullscreenTvMirrorDialog(
             .padding(horizontal = 6.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        IconButton(onClick = { onShowKeyboardInputChange(!showKeyboardInput) }) {
+          Icon(
+            imageVector = Icons.Rounded.Keyboard,
+            contentDescription = "Bật bàn phím nhập chữ",
+            tint = if (showKeyboardInput) AccentCyan else TextPrimary,
+          )
+        }
         IconButton(onClick = onToggleLiveMirroring) {
           Icon(
             imageVector = if (isMirroringLive) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -394,6 +454,69 @@ fun FullscreenTvMirrorDialog(
             contentDescription = "Thu nhỏ màn hình TV",
             tint = TextPrimary,
           )
+        }
+      }
+
+      if (showKeyboardInput) {
+        Row(
+          modifier =
+            Modifier
+              .align(Alignment.BottomCenter)
+              .fillMaxWidth()
+              .padding(12.dp)
+              .clip(RoundedCornerShape(20.dp))
+              .background(GlassFillDark.copy(alpha = 0.92f))
+              .border(1.dp, GlassBorderLight, RoundedCornerShape(20.dp))
+              .padding(horizontal = 10.dp, vertical = 8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedTextField(
+            value = fullscreenText,
+            onValueChange = { fullscreenText = it },
+            placeholder = { Text("Gõ nội dung tìm kiếm lên TV...", color = TextMuted) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions =
+              KeyboardActions(
+                onSend = {
+                  if (fullscreenText.isNotBlank()) {
+                    onSendText(fullscreenText, true)
+                    fullscreenText = ""
+                    onShowKeyboardInputChange(false)
+                  }
+                }
+              ),
+            shape = RoundedCornerShape(14.dp),
+            colors =
+              OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = AccentCyan,
+                unfocusedBorderColor = GlassBorderLight,
+                focusedContainerColor = GlassFillBase,
+                unfocusedContainerColor = GlassFillBase,
+                focusedTextColor = TextPrimary,
+                unfocusedTextColor = TextPrimary,
+              ),
+            modifier = Modifier.weight(1f).focusRequester(inputFocusRequester),
+          )
+          GlassActionButton(
+            onClick = {
+              if (fullscreenText.isNotBlank()) {
+                onSendText(fullscreenText, true)
+                fullscreenText = ""
+                onShowKeyboardInputChange(false)
+              }
+            },
+            enabled = fullscreenText.isNotBlank(),
+            accent = true,
+            modifier = Modifier.height(50.dp),
+          ) {
+            Icon(
+              imageVector = Icons.AutoMirrored.Rounded.Send,
+              contentDescription = "Gửi chữ lên TV",
+              tint = AccentCyan,
+            )
+          }
         }
       }
     }

@@ -155,6 +155,9 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
   private val _toastMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
   val toastMessages = _toastMessages.asSharedFlow()
 
+  private val _openKeyboardEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+  val openKeyboardEvents = _openKeyboardEvents.asSharedFlow()
+
   private var shellIdCounter = 1L
   private var connectJob: Job? = null
 
@@ -387,9 +390,12 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
     viewModelScope.launch {
       adbClient.sendTap(x, y).fold(
         onSuccess = {
-          delay(250)
+          delay(300)
           if (!_isMirroringLive.value) {
             captureSingleFrame()
+          }
+          if (adbClient.isTvTextInputFocused()) {
+            _openKeyboardEvents.tryEmit(Unit)
           }
         },
         onFailure = { err -> _toastMessages.tryEmit(err.message ?: "Không gửi được thao tác chạm") },
@@ -399,9 +405,29 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
 
   fun sendRemoteKey(key: RemoteKeyEvent) {
     viewModelScope.launch {
-      adbClient.sendKeyEvent(key.keyCode).onFailure { err ->
-        _toastMessages.tryEmit(err.message ?: "Không gửi được phím ${key.vietnameseLabel}")
-      }
+      adbClient.sendKeyEvent(key.keyCode).fold(
+        onSuccess = {
+          if (key == RemoteKeyEvent.DPAD_CENTER) {
+            delay(300)
+            if (adbClient.isTvTextInputFocused()) {
+              _openKeyboardEvents.tryEmit(Unit)
+            }
+          }
+        },
+        onFailure = { err ->
+          _toastMessages.tryEmit(err.message ?: "Không gửi được phím ${key.vietnameseLabel}")
+        },
+      )
+    }
+  }
+
+  fun clearBackgroundApps() {
+    if (_connectionState.value !is TvConnectionState.Connected) return
+    viewModelScope.launch {
+      adbClient.clearBackgroundApps().fold(
+        onSuccess = { msg -> _toastMessages.tryEmit(msg) },
+        onFailure = { err -> _toastMessages.tryEmit(err.message ?: "Không thể xóa đa nhiệm TV") },
+      )
     }
   }
 

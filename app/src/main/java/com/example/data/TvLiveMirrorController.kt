@@ -105,12 +105,12 @@ class TvLiveMirrorController(
         val commands =
           listOf(
             MirrorCommand(
-              cmd = "screenrecord --output-format=h264 --bit-rate 1200000 --time-limit 180 --size ${targetW}x${targetH} -",
+              cmd = "screenrecord --output-format=h264 --bit-rate 2200000 --time-limit 180 --size ${targetW}x${targetH} -",
               initW = targetW,
               initH = targetH,
             ),
             MirrorCommand(
-              cmd = "screenrecord --output-format=h264 --bit-rate 1200000 --time-limit 180 -",
+              cmd = "screenrecord --output-format=h264 --bit-rate 2200000 --time-limit 180 -",
               initW = nativeW,
               initH = nativeH,
             ),
@@ -488,7 +488,7 @@ class TvLiveMirrorController(
           feedNalToCodecLockedQuick(nal, nalType, basePtsUs)
         }
       if (queued) return true
-      Thread.sleep(6)
+      Thread.sleep(2)
     }
     return false
   }
@@ -532,7 +532,7 @@ class TvLiveMirrorController(
     val w = if (tvWidth > 0) tvWidth else 1920
     val h = if (tvHeight > 0) tvHeight else 1080
     val maxSide = maxOf(w, h)
-    val scale = if (maxSide > 1024) 1024f / maxSide.toFloat() else 1f
+    val scale = if (maxSide > 1280) 1280f / maxSide.toFloat() else 1f
     val scaledW = ((w * scale).toInt() / 16) * 16
     val scaledH = ((h * scale).toInt() / 16) * 16
     return scaledW.coerceAtLeast(320) to scaledH.coerceAtLeast(240)

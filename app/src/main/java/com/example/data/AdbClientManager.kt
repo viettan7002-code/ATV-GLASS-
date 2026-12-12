@@ -232,6 +232,22 @@ class AdbClientManager(private val context: Context) {
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
     }
 
+  suspend fun clearBackgroundApps(): Result<String> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        withReconnect { dadb ->
+          val resp = dadb.shell("am kill-all")
+          if (resp.exitCode != 0) {
+            throw IllegalStateException(
+              "Không thể xóa đa nhiệm trên TV: ${resp.allOutput.ifBlank { "Lỗi am kill-all" }}"
+            )
+          }
+          runCatching { dadb.shell("pm trim-caches 512M") }
+          "Đã xóa đa nhiệm nền và giải phóng RAM trên TV"
+        }
+      }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
+    }
+
   suspend fun captureTvScreenBitmap(): Result<Bitmap> =
     withContext(Dispatchers.IO) {
       screenCaptureMutex.withLock {
@@ -242,7 +258,7 @@ class AdbClientManager(private val context: Context) {
             if (rawGzipSupported) {
               val gzBytes = runCatching { readCommandStdoutBytes(dadb, "screencap | gzip -1") }.getOrNull()
               if (gzBytes != null && isGzipHeader(gzBytes)) {
-                val rawBmp = runCatching { decodeGzipRawScreencap(gzBytes, maxDimension = 1024) }.getOrNull()
+                val rawBmp = runCatching { decodeGzipRawScreencap(gzBytes, maxDimension = 1280) }.getOrNull()
                 if (rawBmp != null) {
                   return@withReconnect rawBmp
                 }
@@ -253,7 +269,7 @@ class AdbClientManager(private val context: Context) {
             // 2. Luồng PNG trực tiếp qua shell_v2 hoặc exec (không cần ghi file tạm)
             val pngBytes = runCatching { readCommandStdoutBytes(dadb, "screencap -p") }.getOrNull()
             if (pngBytes != null && isPngHeader(pngBytes)) {
-              return@withReconnect decodeSampledBitmapFromBytes(pngBytes, maxDimension = 1024)
+              return@withReconnect decodeSampledBitmapFromBytes(pngBytes, maxDimension = 1280)
                 ?: throw IllegalStateException("Không giải mã được khung hình trực tiếp từ TV.")
             }
 
@@ -272,7 +288,7 @@ class AdbClientManager(private val context: Context) {
                 throw IllegalStateException("Không tải được ảnh màn hình TV: ${pullResult.reason}")
             }
 
-            decodeSampledBitmapFromFile(localFile.absolutePath, maxDimension = 1024)
+            decodeSampledBitmapFromFile(localFile.absolutePath, maxDimension = 1280)
               ?: throw IllegalStateException("Không giải mã được khung hình màn hình TV.")
           }
         }.also {
@@ -377,7 +393,7 @@ class AdbClientManager(private val context: Context) {
     val opts =
       BitmapFactory.Options().apply {
         inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
-        inPreferredConfig = Bitmap.Config.RGB_565
+        inPreferredConfig = Bitmap.Config.ARGB_8888
       }
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
   }
@@ -388,10 +404,28 @@ class AdbClientManager(private val context: Context) {
     val opts =
       BitmapFactory.Options().apply {
         inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
-        inPreferredConfig = Bitmap.Config.RGB_565
+        inPreferredConfig = Bitmap.Config.ARGB_8888
       }
     return BitmapFactory.decodeFile(path, opts)
   }
+
+  suspend fun isTvTextInputFocused(): Boolean =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val out =
+          requireDadb()
+            .shell("dumpsys input_method | grep -E 'inputType=|mInputStarted=|mStartedInputConnection=|mShowRequested=|mIsInputViewShown='")
+            .output
+        val inputTypeMatch = Regex("inputType=0x([0-9a-fA-F]+)").find(out)
+        val inputTypeVal = inputTypeMatch?.groupValues?.getOrNull(1)?.toLongOrNull(16) ?: 0L
+        val hasInputActive =
+          out.contains("mInputStarted=true") ||
+            out.contains("mStartedInputConnection=true") ||
+            out.contains("mShowRequested=true") ||
+            out.contains("mIsInputViewShown=true")
+        inputTypeVal != 0L && hasInputActive
+      }.getOrDefault(false)
+    }
 
   suspend fun sendTextToTv(rawText: String, pressEnter: Boolean): Result<Unit> =
     withContext(Dispatchers.IO) {
