@@ -52,15 +52,22 @@ class TvLiveMirrorController(
   @Volatile private var firstFrameNotified = false
 
   fun attachSurface(surface: Surface) {
-    synchronized(codecLock) {
-      activeSurface = surface
-      val codec = mediaCodec
-      if (codec != null && isCodecConfigured) {
-        runCatching { codec.setOutputSurface(surface) }
-      } else if (spsUnit != null && ppsUnit != null && running.get()) {
-        configureAndStartCodecLocked(surface)
-        flushPendingUnitsLocked()
+    val needsFlush =
+      synchronized(codecLock) {
+        activeSurface = surface
+        val codec = mediaCodec
+        if (codec != null && isCodecConfigured) {
+          runCatching { codec.setOutputSurface(surface) }
+          false
+        } else if (spsUnit != null && ppsUnit != null && running.get()) {
+          configureAndStartCodecLocked(surface)
+          pendingVclUnits.isNotEmpty()
+        } else {
+          false
+        }
       }
+    if (needsFlush) {
+      scope.launch(Dispatchers.IO) { flushPendingUnitsOutsideLock() }
     }
   }
 
@@ -104,12 +111,17 @@ class TvLiveMirrorController(
         val commands =
           listOf(
             MirrorCommand(
-              cmd = "screenrecord --output-format=h264 --bit-rate 1500000 --time-limit 180 --size ${targetW}x${targetH} -",
+              cmd = "screenrecord --output-format=h264 --bit-rate 1400000 --time-limit 180 --size ${targetW}x${targetH} -",
               initW = targetW,
               initH = targetH,
             ),
             MirrorCommand(
-              cmd = "screenrecord --output-format=h264 --bit-rate 1500000 --time-limit 180 -",
+              cmd = "screenrecord --output-format=h264 --bit-rate 1100000 --time-limit 180 --size 768x432 -",
+              initW = 768,
+              initH = 432,
+            ),
+            MirrorCommand(
+              cmd = "screenrecord --output-format=h264 --bit-rate 1400000 --time-limit 180 -",
               initW = nativeW,
               initH = nativeH,
             ),
@@ -188,7 +200,7 @@ class TvLiveMirrorController(
       }
 
     activeStream = stream
-    val chunkChannel = Channel<ByteArray>(capacity = 64)
+    val chunkChannel = Channel<ByteArray>(capacity = 32)
     val sessionStartMs = System.currentTimeMillis()
     var receivedHeader = false
     var decodedAnyFrame = false
@@ -250,7 +262,12 @@ class TvLiveMirrorController(
       val basePtsUs = System.nanoTime() / 1000L
 
       while (currentCoroutineContext().isActive && running.get()) {
-        val idleFlushMs = if (firstFrameNotified && !extractor.trailingLooksLikeIdr()) 45L else 105L
+        val idleFlushMs =
+          if (firstFrameNotified) {
+            if (extractor.trailingLooksLikeIdr()) 40L else 14L
+          } else {
+            60L
+          }
         val chunk = withTimeoutOrNull(idleFlushMs) { chunkChannel.receiveCatching() }
 
         if (chunk != null) {
@@ -274,14 +291,14 @@ class TvLiveMirrorController(
             }
           }
         } else {
-          // Không có byte mới trong 45ms -> TV đang đứng hình, đẩy nốt NAL cuối để hiển thị ngay
+          // Không có byte mới trong 14ms -> TV đang đứng hình, đẩy nốt NAL cuối để hiển thị ngay
           extractor.flushTrailingUnit { nal ->
             if (handleNalUnit(nal, basePtsUs)) decodedAnyFrame = true
             if (spsUnit != null && ppsUnit != null) receivedHeader = true
           }
 
           val elapsed = System.currentTimeMillis() - sessionStartMs
-          if ((!receivedHeader && elapsed > 1_800L) || (!firstFrameNotified && elapsed > 2_600L)) {
+          if ((!receivedHeader && elapsed > 2_400L) || (!firstFrameNotified && elapsed > 3_400L)) {
             val errDetail = stderrBuffer.toString().trim()
             failureReason =
               if (errDetail.isNotEmpty()) errDetail
@@ -395,13 +412,22 @@ class TvLiveMirrorController(
       MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, streamWidth, streamHeight).apply {
         setByteBuffer("csd-0", ByteBuffer.wrap(csdCombined))
         setInteger(MediaFormat.KEY_PRIORITY, 0)
+        setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
           setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
       }
 
     val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-    decoder.configure(format, surface, null, 0)
+    try {
+      decoder.configure(format, surface, null, 0)
+    } catch (_: Throwable) {
+      val basicFormat =
+        MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, streamWidth, streamHeight).apply {
+          setByteBuffer("csd-0", ByteBuffer.wrap(csdCombined))
+        }
+      decoder.configure(basicFormat, surface, null, 0)
+    }
     decoder.start()
     mediaCodec = decoder
     isCodecConfigured = true
@@ -441,15 +467,6 @@ class TvLiveMirrorController(
       }
   }
 
-  private fun flushPendingUnitsLocked() {
-    val basePts = System.nanoTime() / 1000L
-    while (pendingVclUnits.isNotEmpty() && isCodecConfigured) {
-      val unit = pendingVclUnits.removeFirst()
-      val nalType = unit[4].toInt() and 0x1F
-      feedNalToCodecLockedQuick(unit, nalType, basePts)
-    }
-  }
-
   private fun flushPendingUnitsOutsideLock() {
     val units =
       synchronized(codecLock) {
@@ -481,14 +498,14 @@ class TvLiveMirrorController(
   }
 
   private fun feedNalToCodec(nal: ByteArray, nalType: Int, basePtsUs: Long): Boolean {
-    for (attempt in 0..20) {
+    for (attempt in 0..50) {
       if (!running.get() || !isCodecConfigured) return false
       val queued =
         synchronized(codecLock) {
           feedNalToCodecLockedQuick(nal, nalType, basePtsUs)
         }
       if (queued) return true
-      Thread.sleep(2)
+      Thread.sleep(1)
     }
     return false
   }

@@ -133,6 +133,7 @@ fun RemoteScreen(
   onRequestOpenSyncedKeyboard: () -> Unit,
   onSyncLiveText: (String) -> Unit,
   onCommitTvText: (text: String, pressEnter: Boolean) -> Unit,
+  onKeyboardClosed: () -> Unit,
   onToggleLiveMirroring: () -> Unit,
   onStopMirroring: () -> Unit,
   onCaptureSingleFrame: () -> Unit,
@@ -151,19 +152,15 @@ fun RemoteScreen(
   val searchFocusRequester = remember { FocusRequester() }
 
   var tvTextInput by remember { mutableStateOf(TextFieldValue("")) }
-  var skipNextLiveSync by remember { mutableStateOf(false) }
-  var showQuickKeyboardBar by rememberSaveable { mutableStateOf(false) }
-  var showFullscreenMirror by rememberSaveable { mutableStateOf(false) }
-  var showFullscreenKeyboard by rememberSaveable { mutableStateOf(false) }
+  var showQuickKeyboardBar by remember { mutableStateOf(false) }
+  var showFullscreenMirror by remember { mutableStateOf(false) }
+  var showFullscreenKeyboard by remember { mutableStateOf(false) }
 
   DisposableEffect(Unit) {
-    onDispose { onStopMirroring() }
-  }
-
-  BackHandler(enabled = showQuickKeyboardBar) {
-    showQuickKeyboardBar = false
-    focusManager.clearFocus()
-    keyboardController?.hide()
+    onDispose {
+      onKeyboardClosed()
+      onStopMirroring()
+    }
   }
 
   fun closePhoneKeyboard() {
@@ -171,14 +168,21 @@ fun RemoteScreen(
     showFullscreenKeyboard = false
     focusManager.clearFocus()
     keyboardController?.hide()
+    onKeyboardClosed()
+  }
+
+  BackHandler(enabled = showQuickKeyboardBar) {
+    closePhoneKeyboard()
   }
 
   fun submitCurrentTvText() {
     val current = tvTextInput.text
     onCommitTvText(current, true)
-    skipNextLiveSync = true
     tvTextInput = TextFieldValue("")
-    closePhoneKeyboard()
+    showQuickKeyboardBar = false
+    showFullscreenKeyboard = false
+    focusManager.clearFocus()
+    keyboardController?.hide()
   }
 
   LaunchedEffect(showQuickKeyboardBar) {
@@ -191,7 +195,6 @@ fun RemoteScreen(
 
   LaunchedEffect(openKeyboardEvents) {
     openKeyboardEvents.collect { syncedTvText ->
-      skipNextLiveSync = true
       tvTextInput =
         TextFieldValue(
           text = syncedTvText,
@@ -200,17 +203,19 @@ fun RemoteScreen(
       if (showFullscreenMirror) {
         showFullscreenKeyboard = true
       } else {
+        val wasOpen = showQuickKeyboardBar
         showQuickKeyboardBar = true
+        if (wasOpen) {
+          delay(40)
+          runCatching { searchFocusRequester.requestFocus() }
+          keyboardController?.show()
+        }
       }
     }
   }
 
   LaunchedEffect(tvTextInput.text, showQuickKeyboardBar, showFullscreenKeyboard) {
     if (!showQuickKeyboardBar && !showFullscreenKeyboard) return@LaunchedEffect
-    if (skipNextLiveSync) {
-      skipNextLiveSync = false
-      return@LaunchedEffect
-    }
     delay(150)
     onSyncLiveText(tvTextInput.text)
   }
@@ -229,11 +234,13 @@ fun RemoteScreen(
             ?.firstOrNull()
             ?.trim()
         if (!spoken.isNullOrBlank()) {
-          skipNextLiveSync = true
           tvTextInput = TextFieldValue(spoken, TextRange(spoken.length))
           onCommitTvText(spoken, true)
           tvTextInput = TextFieldValue("")
-          closePhoneKeyboard()
+          showQuickKeyboardBar = false
+          showFullscreenKeyboard = false
+          focusManager.clearFocus()
+          keyboardController?.hide()
         }
       }
     }
@@ -267,6 +274,7 @@ fun RemoteScreen(
         if (showFullscreenKeyboard) {
           showFullscreenKeyboard = false
           keyboardController?.hide()
+          onKeyboardClosed()
         } else {
           onRequestOpenSyncedKeyboard()
         }
@@ -279,6 +287,7 @@ fun RemoteScreen(
       onDismiss = {
         showFullscreenKeyboard = false
         showFullscreenMirror = false
+        onKeyboardClosed()
       },
     )
   }

@@ -162,7 +162,6 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
 
   private val textSyncMutex = Mutex()
   private var confirmedTvText = ""
-  private var imeDismissedAfterFirstEdit = false
 
   private var shellIdCounter = 1L
   private var connectJob: Job? = null
@@ -301,11 +300,11 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
     _liveMirrorMode.value = LiveMirrorMode.VIDEO_H264
     liveMirrorController.start(connected.device.tvWidth, connected.device.tvHeight)
 
-    // Nếu TV đang đứng hình lúc mới mở, chỉ lấy ảnh dự phòng nếu H.264 chưa vẽ sau 750ms
+    // Nếu TV đang đứng hình lúc mới mở, chỉ lấy ảnh dự phòng nếu H.264 chưa vẽ sau 1.35s
     if (_tvScreenBitmap.value == null) {
       initialPreviewJob =
         viewModelScope.launch {
-          delay(750L)
+          delay(1_350L)
           if (
             _isMirroringLive.value &&
               _liveMirrorMode.value == LiveMirrorMode.VIDEO_H264 &&
@@ -339,7 +338,7 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
             _liveMirrorMode.value == LiveMirrorMode.FRAME_STREAM
         ) {
           if (adbClient.shouldYieldFrameStream()) {
-            delay(120L)
+            delay(50L)
             continue
           }
           if (_tvScreenBitmap.value == null) {
@@ -362,8 +361,8 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
               }
             },
           )
-          if (_isMirroringLive.value) {
-            delay(if (consecutiveErrors > 0) 220L else 60L)
+          if (_isMirroringLive.value && consecutiveErrors > 0) {
+            delay(160L)
           }
         }
       }
@@ -401,11 +400,10 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
         delay(280L)
         if (!isActive || _connectionState.value !is TvConnectionState.Connected) return@launch
         if (adbClient.isTvTextInputFocused()) {
-          adbClient.hideTvOnScreenKeyboard()
-          val tvText = adbClient.readFocusedTvInputText() ?: ""
+          adbClient.suppressTvSoftKeyboard(true)
+          val tvText = adbClient.readFocusedTvInputText().orEmpty()
           textSyncMutex.withLock {
             confirmedTvText = tvText
-            imeDismissedAfterFirstEdit = false
           }
           _openKeyboardEvents.tryEmit(tvText)
         }
@@ -420,14 +418,25 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
     keyboardCheckJob?.cancel()
     keyboardCheckJob =
       viewModelScope.launch {
-        adbClient.hideTvOnScreenKeyboard()
-        val tvText = adbClient.readFocusedTvInputText() ?: ""
+        adbClient.suppressTvSoftKeyboard(true)
+        val tvText =
+          if (adbClient.isTvTextInputFocused()) {
+            adbClient.readFocusedTvInputText().orEmpty()
+          } else {
+            ""
+          }
         textSyncMutex.withLock {
           confirmedTvText = tvText
-          imeDismissedAfterFirstEdit = false
         }
         _openKeyboardEvents.tryEmit(tvText)
       }
+  }
+
+  fun onPhoneKeyboardClosed() {
+    if (_connectionState.value !is TvConnectionState.Connected) return
+    viewModelScope.launch {
+      adbClient.suppressTvSoftKeyboard(false)
+    }
   }
 
   fun sendScreenTap(normalizedX: Float, normalizedY: Float) {
@@ -484,10 +493,6 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
         result.fold(
           onSuccess = {
             confirmedTvText = newText
-            if (!imeDismissedAfterFirstEdit) {
-              imeDismissedAfterFirstEdit = true
-              adbClient.hideTvOnScreenKeyboard()
-            }
           },
           onFailure = { err ->
             _toastMessages.tryEmit(err.message ?: "Lỗi đồng bộ chữ lên TV")
@@ -501,17 +506,19 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
     if (_connectionState.value !is TvConnectionState.Connected) return
     viewModelScope.launch {
       textSyncMutex.withLock {
-        val result = adbClient.syncTextDiffToTv(confirmedTvText, newText, pressEnter = pressEnter)
+        val shouldSendEnter = pressEnter && adbClient.isTvTextInputFocused()
+        val result = adbClient.syncTextDiffToTv(confirmedTvText, newText, pressEnter = shouldSendEnter)
         result.fold(
           onSuccess = {
-            confirmedTvText = if (pressEnter) "" else newText
-            imeDismissedAfterFirstEdit = false
-            adbClient.hideTvOnScreenKeyboard()
-            _toastMessages.tryEmit("Đã gửi chữ lên màn hình TV")
+            confirmedTvText = if (shouldSendEnter) "" else newText
+            _toastMessages.tryEmit(
+              if (shouldSendEnter) "Đã gửi chữ và xác nhận trên TV" else "Đã đồng bộ chữ lên ô nhập TV"
+            )
           },
           onFailure = { err -> _toastMessages.tryEmit(err.message ?: "Lỗi gửi chữ lên TV") },
         )
       }
+      adbClient.suppressTvSoftKeyboard(false)
     }
   }
 

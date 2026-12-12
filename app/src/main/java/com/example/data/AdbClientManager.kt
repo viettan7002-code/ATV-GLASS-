@@ -31,6 +31,7 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.nio.ShortBuffer
 import java.text.Normalizer
 import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.Dispatchers
@@ -66,8 +67,11 @@ class AdbClientManager(private val context: Context) {
   private var lastPort: Int = 5555
   @Volatile private var rawGzipSupported = true
   @Volatile private var priorityYieldUntilMs = 0L
+  private var reusableRawScreencapBuf = ByteArray(0)
+  private var savedHardKeyboardSetting: String? = null
+  private var hasChangedHardKeyboardSetting = false
 
-  fun markUserInteraction(durationMs: Long = 650L) {
+  fun markUserInteraction(durationMs: Long = 180L) {
     val target = System.currentTimeMillis() + durationMs
     if (target > priorityYieldUntilMs) {
       priorityYieldUntilMs = target
@@ -182,6 +186,11 @@ class AdbClientManager(private val context: Context) {
 
   suspend fun disconnect() =
     withContext(Dispatchers.IO) {
+      if (hasChangedHardKeyboardSetting) {
+        val restoreVal = savedHardKeyboardSetting ?: "1"
+        runCatching { runFastShellCommand("settings put secure show_ime_with_hard_keyboard $restoreVal") }
+        hasChangedHardKeyboardSetting = false
+      }
       connectionMutex.withLock {
         lastHost = null
         closeFastShellLocked()
@@ -284,7 +293,7 @@ class AdbClientManager(private val context: Context) {
 
   suspend fun sendKeyEvent(keyCode: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
-      markUserInteraction(650L)
+      markUserInteraction(160L)
       runCatching {
         val (exitCode, output) = runFastShellCommand("input keyevent $keyCode")
         if (exitCode != 0) {
@@ -295,7 +304,7 @@ class AdbClientManager(private val context: Context) {
 
   suspend fun sendTap(x: Int, y: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
-      markUserInteraction(750L)
+      markUserInteraction(200L)
       runCatching {
         val (exitCode, output) = runFastShellCommand("input tap $x $y")
         if (exitCode != 0) {
@@ -306,7 +315,7 @@ class AdbClientManager(private val context: Context) {
 
   suspend fun clearBackgroundApps(): Result<String> =
     withContext(Dispatchers.IO) {
-      markUserInteraction(650L)
+      markUserInteraction(300L)
       runCatching {
         withReconnect { dadb ->
           val resp = dadb.shell("am kill-all")
@@ -324,7 +333,7 @@ class AdbClientManager(private val context: Context) {
   suspend fun captureTvScreenBitmap(highRes: Boolean = true): Result<Bitmap> =
     withContext(Dispatchers.IO) {
       screenCaptureMutex.withLock {
-        val targetMaxDim = if (highRes) 1280 else 960
+        val targetMaxDim = if (highRes) 1280 else 768
         val targetConfig = if (highRes) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
         val localFile = File(context.cacheDir, "tv_screen_capture.png")
         runCatching {
@@ -417,46 +426,80 @@ class AdbClientManager(private val context: Context) {
     maxDimension: Int,
     config: Bitmap.Config,
   ): Bitmap? {
-    val raw =
-      GZIPInputStream(ByteArrayInputStream(gzBytes)).use { gz ->
-        gz.readBytes()
+    GZIPInputStream(ByteArrayInputStream(gzBytes), 32 * 1024).use { gz ->
+      val header = ByteArray(16)
+      var hRead = 0
+      while (hRead < 12) {
+        val n = gz.read(header, hRead, 12 - hRead)
+        if (n < 0) return null
+        hRead += n
       }
-    if (raw.size < 16) return null
+      val width = readIntLe(header, 0)
+      val height = readIntLe(header, 4)
+      val format = readIntLe(header, 8)
+      // Format 1 = PIXEL_FORMAT_RGBA_8888
+      if (format != 1 || width !in 64..7680 || height !in 64..4320) return null
 
-    val width = readIntLe(raw, 0)
-    val height = readIntLe(raw, 4)
-    val format = readIntLe(raw, 8)
-    // Format 1 = PIXEL_FORMAT_RGBA_8888
-    if (format != 1 || width !in 64..7680 || height !in 64..4320) return null
-
-    val expectedPixelBytes = width.toLong() * height.toLong() * 4L
-    if (expectedPixelBytes > 64L * 1024L * 1024L) return null
-    val headerSize = raw.size - expectedPixelBytes.toInt()
-    if (headerSize != 12 && headerSize != 16) return null
-
-    val fullBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-    fullBitmap.copyPixelsFromBuffer(ByteBuffer.wrap(raw, headerSize, expectedPixelBytes.toInt()))
-
-    val maxSide = maxOf(width, height)
-    if (maxSide <= maxDimension) {
-      return if (config == Bitmap.Config.ARGB_8888) {
-        fullBitmap
-      } else {
-        fullBitmap.copy(config, false).also { fullBitmap.recycle() }
+      val expectedPixelBytes = width.toLong() * height.toLong() * 4L
+      if (expectedPixelBytes > 64L * 1024L * 1024L) return null
+      val totalNeeded = expectedPixelBytes.toInt() + 4 // tối đa 4 byte header bổ sung (API 29+ colorspace)
+      if (reusableRawScreencapBuf.size < totalNeeded) {
+        reusableRawScreencapBuf = ByteArray(totalNeeded)
       }
-    }
+      var totalRead = 0
+      while (totalRead < totalNeeded) {
+        val n = gz.read(reusableRawScreencapBuf, totalRead, totalNeeded - totalRead)
+        if (n < 0) break
+        totalRead += n
+      }
+      val extraHeader = totalRead - expectedPixelBytes.toInt()
+      if (extraHeader != 0 && extraHeader != 4) return null
+      val pixelOffset = extraHeader
 
-    val scale = maxDimension.toFloat() / maxSide.toFloat()
-    val scaledW = (width * scale).toInt().coerceAtLeast(1)
-    val scaledH = (height * scale).toInt().coerceAtLeast(1)
-    val scaled = Bitmap.createScaledBitmap(fullBitmap, scaledW, scaledH, true)
-    if (scaled !== fullBitmap) {
-      fullBitmap.recycle()
-    }
-    return if (config == Bitmap.Config.ARGB_8888) {
-      scaled
-    } else {
-      scaled.copy(config, false).also { scaled.recycle() }
+      val maxSide = maxOf(width, height)
+      if (config == Bitmap.Config.RGB_565) {
+        val scale = if (maxSide > maxDimension) maxDimension.toFloat() / maxSide.toFloat() else 1f
+        val outW = (width * scale).toInt().coerceAtLeast(1)
+        val outH = (height * scale).toInt().coerceAtLeast(1)
+        val pixels565 = ShortArray(outW * outH)
+        val raw = reusableRawScreencapBuf
+        val rowStride = width * 4
+        var outIdx = 0
+        for (oy in 0 until outH) {
+          val sy = (oy * height) / outH
+          val rowBase = pixelOffset + sy * rowStride
+          for (ox in 0 until outW) {
+            val sx = (ox * width) / outW
+            val p = rowBase + sx * 4
+            val r = raw[p].toInt() and 0xFF
+            val g = raw[p + 1].toInt() and 0xFF
+            val b = raw[p + 2].toInt() and 0xFF
+            pixels565[outIdx++] =
+              (((r and 0xF8) shl 8) or ((g and 0xFC) shl 3) or ((b and 0xF8) ushr 3)).toShort()
+          }
+        }
+        return Bitmap.createBitmap(outW, outH, Bitmap.Config.RGB_565).apply {
+          copyPixelsFromBuffer(ShortBuffer.wrap(pixels565))
+        }
+      }
+
+      val fullBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+      fullBitmap.copyPixelsFromBuffer(
+        ByteBuffer.wrap(reusableRawScreencapBuf, pixelOffset, expectedPixelBytes.toInt())
+      )
+
+      if (maxSide <= maxDimension) {
+        return fullBitmap
+      }
+
+      val scale = maxDimension.toFloat() / maxSide.toFloat()
+      val scaledW = (width * scale).toInt().coerceAtLeast(1)
+      val scaledH = (height * scale).toInt().coerceAtLeast(1)
+      val scaled = Bitmap.createScaledBitmap(fullBitmap, scaledW, scaledH, true)
+      if (scaled !== fullBitmap) {
+        fullBitmap.recycle()
+      }
+      return scaled
     }
   }
 
@@ -537,29 +580,33 @@ class AdbClientManager(private val context: Context) {
       }.getOrDefault(false)
     }
 
-  suspend fun hideTvOnScreenKeyboard(): Boolean =
+  suspend fun suppressTvSoftKeyboard(suppress: Boolean) {
     withContext(Dispatchers.IO) {
       runCatching {
-        val (_, out) =
-          runFastShellCommand(
-            "dumpsys input_method | grep -E 'mIsInputViewShown=|isInputViewShown=|mInputShown=|mShowRequested='"
-          )
-        val isShown =
-          Regex("""(mIsInputViewShown|isInputViewShown|mInputShown)\s*=\s*true""").containsMatchIn(out)
-        if (isShown) {
-          markUserInteraction(500L)
-          runFastShellCommand("input keyevent 4")
-          true
-        } else {
-          false
+        if (suppress) {
+          if (!hasChangedHardKeyboardSetting) {
+            val (_, current) = runFastShellCommand("settings get secure show_ime_with_hard_keyboard")
+            val trimmed = current.trim()
+            val prev = if (trimmed == "0" || trimmed == "1") trimmed else "1"
+            savedHardKeyboardSetting = prev
+            if (prev != "0") {
+              runFastShellCommand("settings put secure show_ime_with_hard_keyboard 0")
+              hasChangedHardKeyboardSetting = true
+            }
+          }
+        } else if (hasChangedHardKeyboardSetting) {
+          val restoreVal = savedHardKeyboardSetting ?: "1"
+          runFastShellCommand("settings put secure show_ime_with_hard_keyboard $restoreVal")
+          hasChangedHardKeyboardSetting = false
         }
-      }.getOrDefault(false)
+      }
     }
+  }
 
   suspend fun readFocusedTvInputText(): String? =
     withContext(Dispatchers.IO) {
       runCatching {
-        markUserInteraction(800L)
+        markUserInteraction(450L)
         val (_, xmlOut) =
           runFastShellCommand(
             "(uiautomator dump --compressed /data/local/tmp/atv_ui.xml >/dev/null 2>&1 || uiautomator dump /data/local/tmp/atv_ui.xml >/dev/null 2>&1) && cat /data/local/tmp/atv_ui.xml"
@@ -574,44 +621,57 @@ class AdbClientManager(private val context: Context) {
     val parser = Xml.newPullParser()
     parser.setInput(StringReader(xml))
 
-    var focusedEditableText: String? = null
-    var searchEditableText: String? = null
-
     var event = parser.eventType
     while (event != XmlPullParser.END_DOCUMENT) {
       if (event == XmlPullParser.START_TAG && parser.name == "node") {
         val isFocused = parser.getAttributeValue(null, "focused") == "true"
+        val isEditableAttr = parser.getAttributeValue(null, "editable") == "true"
         val isPassword = parser.getAttributeValue(null, "password") == "true"
         val isShowingHint = parser.getAttributeValue(null, "showing-hint") == "true"
         val cls = parser.getAttributeValue(null, "class").orEmpty()
-        val resId = parser.getAttributeValue(null, "resource-id").orEmpty().lowercase()
         val hint = parser.getAttributeValue(null, "hint").orEmpty()
         val rawText = parser.getAttributeValue(null, "text").orEmpty()
 
-        val looksEditable =
-          cls.contains("EditText", ignoreCase = true) ||
-            cls.contains("SearchView", ignoreCase = true) ||
-            cls.contains("AutoComplete", ignoreCase = true) ||
-            resId.contains("search_src_text") ||
-            resId.contains("lb_search_text_editor") ||
-            resId.contains("search_edit") ||
-            resId.contains("search_bar") ||
-            resId.contains("query")
+        val isRealTextInput =
+          isEditableAttr ||
+            cls.contains("EditText", ignoreCase = true) ||
+            cls.contains("AutoCompleteTextView", ignoreCase = true) ||
+            cls.contains("ExtractEditText", ignoreCase = true)
 
-        if (looksEditable && !isPassword) {
-          val cleanText =
-            if (isShowingHint || (hint.isNotEmpty() && rawText == hint)) "" else rawText
-          if (isFocused) {
-            focusedEditableText = cleanText
-            break
-          } else if (searchEditableText == null && cleanText.isNotEmpty()) {
-            searchEditableText = cleanText
+        if (isFocused && isRealTextInput && !isPassword) {
+          val normalizedHintCheck = rawText.trim().lowercase().trimEnd('.', '…')
+          val looksLikeCommonHint =
+            normalizedHintCheck in
+              setOf(
+                "tìm kiếm",
+                "tim kiem",
+                "search",
+                "tìm kiếm trên youtube",
+                "search youtube",
+                "nhập nội dung tìm kiếm",
+                "nhập từ khóa",
+                "type to search",
+                "search apps and games",
+                "tìm kiếm ứng dụng và trò chơi",
+                "nói để tìm kiếm",
+                "speak to search",
+                "search or type url",
+                "nhập văn bản",
+              )
+          return if (
+            isShowingHint ||
+              (hint.isNotEmpty() && rawText == hint) ||
+              looksLikeCommonHint
+          ) {
+            ""
+          } else {
+            rawText
           }
         }
       }
       event = parser.next()
     }
-    return focusedEditableText ?: searchEditableText
+    return null
   }
 
   private fun normalizeForAdbInput(text: String): String {

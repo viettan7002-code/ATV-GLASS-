@@ -364,6 +364,7 @@ fun TvRemoteApp(
                   onRequestOpenSyncedKeyboard = viewModel::openKeyboardWithTvSync,
                   onSyncLiveText = viewModel::syncLiveTvText,
                   onCommitTvText = viewModel::commitTvText,
+                  onKeyboardClosed = viewModel::onPhoneKeyboardClosed,
                   onToggleLiveMirroring = viewModel::toggleLiveMirroring,
                   onStopMirroring = viewModel::stopLiveMirroring,
                   onCaptureSingleFrame = viewModel::captureSingleFrame,
