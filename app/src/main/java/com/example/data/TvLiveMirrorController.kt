@@ -9,7 +9,6 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
 import dadb.AdbShellPacket
-import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
@@ -105,12 +104,12 @@ class TvLiveMirrorController(
         val commands =
           listOf(
             MirrorCommand(
-              cmd = "screenrecord --output-format=h264 --bit-rate 2200000 --time-limit 180 --size ${targetW}x${targetH} -",
+              cmd = "screenrecord --output-format=h264 --bit-rate 1500000 --time-limit 180 --size ${targetW}x${targetH} -",
               initW = targetW,
               initH = targetH,
             ),
             MirrorCommand(
-              cmd = "screenrecord --output-format=h264 --bit-rate 2200000 --time-limit 180 -",
+              cmd = "screenrecord --output-format=h264 --bit-rate 1500000 --time-limit 180 -",
               initW = nativeW,
               initH = nativeH,
             ),
@@ -251,7 +250,8 @@ class TvLiveMirrorController(
       val basePtsUs = System.nanoTime() / 1000L
 
       while (currentCoroutineContext().isActive && running.get()) {
-        val chunk = withTimeoutOrNull(140L) { chunkChannel.receiveCatching() }
+        val idleFlushMs = if (firstFrameNotified && !extractor.trailingLooksLikeIdr()) 45L else 105L
+        val chunk = withTimeoutOrNull(idleFlushMs) { chunkChannel.receiveCatching() }
 
         if (chunk != null) {
           if (chunk.isClosed) {
@@ -274,7 +274,7 @@ class TvLiveMirrorController(
             }
           }
         } else {
-          // Không có byte mới trong 140ms -> TV đang đứng hình, đẩy nốt NAL cuối để hiển thị ngay
+          // Không có byte mới trong 45ms -> TV đang đứng hình, đẩy nốt NAL cuối để hiển thị ngay
           extractor.flushTrailingUnit { nal ->
             if (handleNalUnit(nal, basePtsUs)) decodedAnyFrame = true
             if (spsUnit != null && ppsUnit != null) receivedHeader = true
@@ -532,7 +532,7 @@ class TvLiveMirrorController(
     val w = if (tvWidth > 0) tvWidth else 1920
     val h = if (tvHeight > 0) tvHeight else 1080
     val maxSide = maxOf(w, h)
-    val scale = if (maxSide > 1280) 1280f / maxSide.toFloat() else 1f
+    val scale = if (maxSide > 1024) 1024f / maxSide.toFloat() else 1f
     val scaledW = ((w * scale).toInt() / 16) * 16
     val scaledH = ((h * scale).toInt() / 16) * 16
     return scaledW.coerceAtLeast(320) to scaledH.coerceAtLeast(240)
@@ -549,14 +549,19 @@ class TvLiveMirrorController(
     if (containsKey(key)) getInteger(key) else null
 
   private class AnnexBExtractor {
-    private val buffer = ByteArrayOutputStream(64 * 1024)
-    private var bytes = ByteArray(0)
+    private var bytes = ByteArray(128 * 1024)
+    private var length = 0
 
     fun append(chunk: ByteArray): Boolean {
-      buffer.write(chunk)
-      bytes = buffer.toByteArray()
-      val firstStart = findStartCode(bytes, 0)
-      if (firstStart < 0 && bytes.size > 16 * 1024) {
+      if (length + chunk.size > bytes.size) {
+        val newCap = maxOf(bytes.size * 2, length + chunk.size)
+        bytes = bytes.copyOf(newCap)
+      }
+      System.arraycopy(chunk, 0, bytes, length, chunk.size)
+      length += chunk.size
+
+      val firstStart = findStartCode(0)
+      if (firstStart < 0 && length > 16 * 1024) {
         return false
       }
       if (firstStart > 0) {
@@ -565,13 +570,22 @@ class TvLiveMirrorController(
       return true
     }
 
+    fun trailingLooksLikeIdr(): Boolean {
+      if (length < 5) return false
+      val sc = findStartCode(0)
+      if (sc != 0) return false
+      val scLen = startCodeLength(0)
+      if (scLen >= length) return false
+      return (bytes[scLen].toInt() and 0x1F) == 5
+    }
+
     fun drainCompleteUnits(onUnit: (ByteArray) -> Unit) {
-      var cursor = findStartCode(bytes, 0)
+      var cursor = findStartCode(0)
       if (cursor < 0) return
 
       while (true) {
-        val scLen = startCodeLength(bytes, cursor)
-        val next = findStartCode(bytes, cursor + scLen)
+        val scLen = startCodeLength(cursor)
+        val next = findStartCode(cursor + scLen)
         if (next < 0) break
         onUnit(bytes.copyOfRange(cursor, next))
         cursor = next
@@ -583,11 +597,10 @@ class TvLiveMirrorController(
     }
 
     fun flushTrailingUnit(onUnit: (ByteArray) -> Unit) {
-      val first = findStartCode(bytes, 0)
-      if (first == 0 && bytes.size > startCodeLength(bytes, 0) + 4) {
-        onUnit(bytes)
-        buffer.reset()
-        bytes = ByteArray(0)
+      val first = findStartCode(0)
+      if (first == 0 && length > startCodeLength(0) + 4) {
+        onUnit(bytes.copyOfRange(0, length))
+        length = 0
       }
     }
 
@@ -597,20 +610,22 @@ class TvLiveMirrorController(
     }
 
     private fun trimPrefix(offset: Int) {
-      val remaining = bytes.copyOfRange(offset, bytes.size)
-      buffer.reset()
-      buffer.write(remaining)
-      bytes = remaining
+      val remaining = length - offset
+      if (remaining > 0) {
+        System.arraycopy(bytes, offset, bytes, 0, remaining)
+      }
+      length = remaining.coerceAtLeast(0)
     }
 
-    private fun findStartCode(data: ByteArray, from: Int): Int {
+    private fun findStartCode(from: Int): Int {
       var i = from
-      while (i <= data.size - 3) {
-        if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
-          if (data[i + 2] == 1.toByte()) {
-            return if (i > 0 && data[i - 1] == 0.toByte() && i - 1 >= from) i - 1 else i
+      val limit = length - 3
+      while (i <= limit) {
+        if (bytes[i] == 0.toByte() && bytes[i + 1] == 0.toByte()) {
+          if (bytes[i + 2] == 1.toByte()) {
+            return if (i > 0 && bytes[i - 1] == 0.toByte() && i - 1 >= from) i - 1 else i
           }
-          if (i <= data.size - 4 && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte()) {
+          if (i <= length - 4 && bytes[i + 2] == 0.toByte() && bytes[i + 3] == 1.toByte()) {
             return i
           }
         }
@@ -619,8 +634,8 @@ class TvLiveMirrorController(
       return -1
     }
 
-    private fun startCodeLength(data: ByteArray, pos: Int): Int {
-      return if (pos + 3 < data.size && data[pos + 2] == 0.toByte() && data[pos + 3] == 1.toByte()) 4 else 3
+    private fun startCodeLength(pos: Int): Int {
+      return if (pos + 3 < length && bytes[pos + 2] == 0.toByte() && bytes[pos + 3] == 1.toByte()) 4 else 3
     }
   }
 }

@@ -89,8 +89,10 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -127,7 +129,10 @@ fun RemoteScreen(
   videoAspectRatio: Float,
   isCapturingFrame: Boolean,
   mirrorError: String?,
-  openKeyboardEvents: SharedFlow<Unit>,
+  openKeyboardEvents: SharedFlow<String>,
+  onRequestOpenSyncedKeyboard: () -> Unit,
+  onSyncLiveText: (String) -> Unit,
+  onCommitTvText: (text: String, pressEnter: Boolean) -> Unit,
   onToggleLiveMirroring: () -> Unit,
   onStopMirroring: () -> Unit,
   onCaptureSingleFrame: () -> Unit,
@@ -136,7 +141,6 @@ fun RemoteScreen(
   onDetachMirrorSurface: (Surface) -> Unit,
   onSendKey: (RemoteKeyEvent) -> Unit,
   onClearBackgroundApps: () -> Unit,
-  onSendText: (text: String, pressEnter: Boolean) -> Unit,
   onGoToConnect: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -146,7 +150,8 @@ fun RemoteScreen(
   val keyboardController = LocalSoftwareKeyboardController.current
   val searchFocusRequester = remember { FocusRequester() }
 
-  var tvTextInput by rememberSaveable { mutableStateOf("") }
+  var tvTextInput by remember { mutableStateOf(TextFieldValue("")) }
+  var skipNextLiveSync by remember { mutableStateOf(false) }
   var showQuickKeyboardBar by rememberSaveable { mutableStateOf(false) }
   var showFullscreenMirror by rememberSaveable { mutableStateOf(false) }
   var showFullscreenKeyboard by rememberSaveable { mutableStateOf(false) }
@@ -161,12 +166,19 @@ fun RemoteScreen(
     keyboardController?.hide()
   }
 
-  fun openPhoneKeyboardForTv() {
-    if (showFullscreenMirror) {
-      showFullscreenKeyboard = true
-    } else {
-      showQuickKeyboardBar = true
-    }
+  fun closePhoneKeyboard() {
+    showQuickKeyboardBar = false
+    showFullscreenKeyboard = false
+    focusManager.clearFocus()
+    keyboardController?.hide()
+  }
+
+  fun submitCurrentTvText() {
+    val current = tvTextInput.text
+    onCommitTvText(current, true)
+    skipNextLiveSync = true
+    tvTextInput = TextFieldValue("")
+    closePhoneKeyboard()
   }
 
   LaunchedEffect(showQuickKeyboardBar) {
@@ -178,9 +190,29 @@ fun RemoteScreen(
   }
 
   LaunchedEffect(openKeyboardEvents) {
-    openKeyboardEvents.collect {
-      openPhoneKeyboardForTv()
+    openKeyboardEvents.collect { syncedTvText ->
+      skipNextLiveSync = true
+      tvTextInput =
+        TextFieldValue(
+          text = syncedTvText,
+          selection = TextRange(syncedTvText.length),
+        )
+      if (showFullscreenMirror) {
+        showFullscreenKeyboard = true
+      } else {
+        showQuickKeyboardBar = true
+      }
     }
+  }
+
+  LaunchedEffect(tvTextInput.text, showQuickKeyboardBar, showFullscreenKeyboard) {
+    if (!showQuickKeyboardBar && !showFullscreenKeyboard) return@LaunchedEffect
+    if (skipNextLiveSync) {
+      skipNextLiveSync = false
+      return@LaunchedEffect
+    }
+    delay(150)
+    onSyncLiveText(tvTextInput.text)
   }
 
   fun triggerKey(key: RemoteKeyEvent) {
@@ -197,7 +229,11 @@ fun RemoteScreen(
             ?.firstOrNull()
             ?.trim()
         if (!spoken.isNullOrBlank()) {
-          onSendText(spoken, true)
+          skipNextLiveSync = true
+          tvTextInput = TextFieldValue(spoken, TextRange(spoken.length))
+          onCommitTvText(spoken, true)
+          tvTextInput = TextFieldValue("")
+          closePhoneKeyboard()
         }
       }
     }
@@ -225,8 +261,17 @@ fun RemoteScreen(
       hasRenderedVideoFrame = hasRenderedVideoFrame,
       videoAspectRatio = videoAspectRatio,
       showKeyboardInput = showFullscreenKeyboard,
-      onShowKeyboardInputChange = { showFullscreenKeyboard = it },
-      onSendText = onSendText,
+      textValue = tvTextInput,
+      onTextValueChange = { tvTextInput = it },
+      onToggleKeyboard = {
+        if (showFullscreenKeyboard) {
+          showFullscreenKeyboard = false
+          keyboardController?.hide()
+        } else {
+          onRequestOpenSyncedKeyboard()
+        }
+      },
+      onCommitText = { submitCurrentTvText() },
       onToggleLiveMirroring = onToggleLiveMirroring,
       onSendScreenTap = onSendScreenTap,
       onAttachSurface = onAttachMirrorSurface,
@@ -264,7 +309,7 @@ fun RemoteScreen(
             onOpenFullscreen = { showFullscreenMirror = true },
             onToggleLiveMirroring = onToggleLiveMirroring,
             onCaptureSingleFrame = onCaptureSingleFrame,
-            onOpenKeyboard = { openPhoneKeyboardForTv() },
+            onOpenKeyboard = onRequestOpenSyncedKeyboard,
             onSendScreenTap = onSendScreenTap,
             onAttachSurface = onAttachMirrorSurface,
             onDetachSurface = onDetachMirrorSurface,
@@ -296,11 +341,11 @@ fun RemoteScreen(
           isCapturingFrame = isCapturingFrame,
           mirrorError = mirrorError,
           isFullscreenOpen = showFullscreenMirror,
-          maxPreviewHeight = 195.dp,
+          maxPreviewHeight = 180.dp,
           onOpenFullscreen = { showFullscreenMirror = true },
           onToggleLiveMirroring = onToggleLiveMirroring,
           onCaptureSingleFrame = onCaptureSingleFrame,
-          onOpenKeyboard = { openPhoneKeyboardForTv() },
+          onOpenKeyboard = onRequestOpenSyncedKeyboard,
           onSendScreenTap = onSendScreenTap,
           onAttachSurface = onAttachMirrorSurface,
           onDetachSurface = onDetachMirrorSurface,
@@ -341,21 +386,13 @@ fun RemoteScreen(
         OutlinedTextField(
           value = tvTextInput,
           onValueChange = { tvTextInput = it },
-          placeholder = { Text("Gõ chữ gửi lên TV...", color = TextMuted) },
+          placeholder = { Text("Gõ chữ đồng bộ trực tiếp lên TV...", color = TextMuted, maxLines = 1) },
           singleLine = true,
           enabled = isConnected,
           keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
           keyboardActions =
             KeyboardActions(
-              onSend = {
-                if (tvTextInput.isNotBlank()) {
-                  onSendText(tvTextInput, true)
-                  tvTextInput = ""
-                }
-                showQuickKeyboardBar = false
-                focusManager.clearFocus()
-                keyboardController?.hide()
-              }
+              onSend = { submitCurrentTvText() }
             ),
           shape = RoundedCornerShape(14.dp),
           colors =
@@ -387,16 +424,8 @@ fun RemoteScreen(
           )
         }
         GlassActionButton(
-          onClick = {
-            if (tvTextInput.isNotBlank()) {
-              onSendText(tvTextInput, true)
-              tvTextInput = ""
-            }
-            showQuickKeyboardBar = false
-            focusManager.clearFocus()
-            keyboardController?.hide()
-          },
-          enabled = isConnected && tvTextInput.isNotBlank(),
+          onClick = { submitCurrentTvText() },
+          enabled = isConnected && tvTextInput.text.isNotBlank(),
           accent = true,
           contentPadding = PaddingValues(0.dp),
           modifier = Modifier.size(48.dp).testTag("remote_send_text_button"),
@@ -408,11 +437,7 @@ fun RemoteScreen(
           )
         }
         IconButton(
-          onClick = {
-            showQuickKeyboardBar = false
-            focusManager.clearFocus()
-            keyboardController?.hide()
-          },
+          onClick = { closePhoneKeyboard() },
           modifier = Modifier.size(42.dp).testTag("close_quick_keyboard_button"),
         ) {
           Icon(

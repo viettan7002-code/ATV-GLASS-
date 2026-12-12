@@ -64,6 +64,8 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -121,7 +123,7 @@ fun LiveTvMirrorCard(
   GlassCard(
     highlighted = isMirroringLive,
     modifier = modifier.fillMaxWidth(),
-    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
   ) {
     Row(
       modifier = Modifier.fillMaxWidth(),
@@ -144,10 +146,12 @@ fun LiveTvMirrorCard(
             },
           modifier = Modifier.size(20.dp),
         )
-        Column {
+        Column(modifier = Modifier.weight(1f)) {
           Text(
             text = "Màn hình TV trực tiếp",
             style = MaterialTheme.typography.titleSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
           Text(
             text = statusSubtitle,
@@ -159,6 +163,7 @@ fun LiveTvMirrorCard(
                 else -> TextMuted
               },
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
         }
       }
@@ -317,6 +322,9 @@ fun LiveTvMirrorCard(
             text = if (isMirroringLive) "Dừng trực tiếp" else "Mở màn hình TV",
             style = MaterialTheme.typography.labelLarge,
             color = TextPrimary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
           )
         }
       }
@@ -340,6 +348,9 @@ fun LiveTvMirrorCard(
             text = "Chụp 1 ảnh",
             style = MaterialTheme.typography.labelMedium,
             color = TextPrimary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
           )
         }
       }
@@ -355,8 +366,10 @@ fun FullscreenTvMirrorDialog(
   hasRenderedVideoFrame: Boolean,
   videoAspectRatio: Float,
   showKeyboardInput: Boolean,
-  onShowKeyboardInputChange: (Boolean) -> Unit,
-  onSendText: (text: String, pressEnter: Boolean) -> Unit,
+  textValue: TextFieldValue,
+  onTextValueChange: (TextFieldValue) -> Unit,
+  onToggleKeyboard: () -> Unit,
+  onCommitText: (String) -> Unit,
   onToggleLiveMirroring: () -> Unit,
   onSendScreenTap: (normalizedX: Float, normalizedY: Float) -> Unit,
   onAttachSurface: (Surface) -> Unit,
@@ -366,7 +379,6 @@ fun FullscreenTvMirrorDialog(
   val haptic = LocalHapticFeedback.current
   val keyboardController = LocalSoftwareKeyboardController.current
   val inputFocusRequester = remember { FocusRequester() }
-  var fullscreenText by remember { mutableStateOf("") }
   val safeAspect = videoAspectRatio.coerceIn(0.5f, 2.5f)
 
   LaunchedEffect(showKeyboardInput) {
@@ -434,7 +446,7 @@ fun FullscreenTvMirrorDialog(
             .padding(horizontal = 6.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        IconButton(onClick = { onShowKeyboardInputChange(!showKeyboardInput) }) {
+        IconButton(onClick = onToggleKeyboard) {
           Icon(
             imageVector = Icons.Rounded.Keyboard,
             contentDescription = "Bật bàn phím nhập chữ",
@@ -472,19 +484,15 @@ fun FullscreenTvMirrorDialog(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           OutlinedTextField(
-            value = fullscreenText,
-            onValueChange = { fullscreenText = it },
+            value = textValue,
+            onValueChange = onTextValueChange,
             placeholder = { Text("Gõ nội dung tìm kiếm lên TV...", color = TextMuted) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
             keyboardActions =
               KeyboardActions(
                 onSend = {
-                  if (fullscreenText.isNotBlank()) {
-                    onSendText(fullscreenText, true)
-                    fullscreenText = ""
-                    onShowKeyboardInputChange(false)
-                  }
+                  onCommitText(textValue.text)
                 }
               ),
             shape = RoundedCornerShape(14.dp),
@@ -500,14 +508,8 @@ fun FullscreenTvMirrorDialog(
             modifier = Modifier.weight(1f).focusRequester(inputFocusRequester),
           )
           GlassActionButton(
-            onClick = {
-              if (fullscreenText.isNotBlank()) {
-                onSendText(fullscreenText, true)
-                fullscreenText = ""
-                onShowKeyboardInputChange(false)
-              }
-            },
-            enabled = fullscreenText.isNotBlank(),
+            onClick = { onCommitText(textValue.text) },
+            enabled = textValue.text.isNotBlank(),
             accent = true,
             modifier = Modifier.height(50.dp),
           ) {

@@ -60,7 +60,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.data.TvConnectionState
-import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.LiquidGlassBackground
 import com.example.ui.screens.AppsAndApkScreen
 import com.example.ui.screens.ConnectScreen
@@ -158,14 +157,6 @@ fun TvRemoteApp(
     }
   }
 
-  val statusLabel =
-    when (val state = connectionState) {
-      is TvConnectionState.Connected -> "${state.device.model} (${state.device.ip})"
-      is TvConnectionState.Connecting -> "Đang kết nối ${state.ip}..."
-      is TvConnectionState.Error -> "Lỗi kết nối"
-      TvConnectionState.Disconnected -> "Chưa kết nối TV"
-    }
-
   LiquidGlassBackground {
     Scaffold(
       containerColor = Color.Transparent,
@@ -207,6 +198,8 @@ fun TvRemoteApp(
                       text = tab.label,
                       style = MaterialTheme.typography.labelMedium,
                       fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                      maxLines = 1,
+                      softWrap = false,
                     )
                   },
                   colors =
@@ -335,14 +328,6 @@ fun TvRemoteApp(
                 }
               }
             }
-            if (connectionState !is TvConnectionState.Disconnected) {
-              ConnectionStatusPill(
-                isConnected = connectionState is TvConnectionState.Connected,
-                isBusy = connectionState is TvConnectionState.Connecting,
-                statusLabel = statusLabel,
-                onClick = { navigateToTab(ConnectRoute) },
-              )
-            }
           }
 
           Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -376,6 +361,9 @@ fun TvRemoteApp(
                   isCapturingFrame = isCapturingFrame,
                   mirrorError = mirrorError,
                   openKeyboardEvents = viewModel.openKeyboardEvents,
+                  onRequestOpenSyncedKeyboard = viewModel::openKeyboardWithTvSync,
+                  onSyncLiveText = viewModel::syncLiveTvText,
+                  onCommitTvText = viewModel::commitTvText,
                   onToggleLiveMirroring = viewModel::toggleLiveMirroring,
                   onStopMirroring = viewModel::stopLiveMirroring,
                   onCaptureSingleFrame = viewModel::captureSingleFrame,
@@ -384,7 +372,6 @@ fun TvRemoteApp(
                   onDetachMirrorSurface = viewModel::detachMirrorSurface,
                   onSendKey = viewModel::sendRemoteKey,
                   onClearBackgroundApps = viewModel::clearBackgroundApps,
-                  onSendText = viewModel::sendTextInput,
                   onGoToConnect = { navigateToTab(ConnectRoute) },
                 )
               }

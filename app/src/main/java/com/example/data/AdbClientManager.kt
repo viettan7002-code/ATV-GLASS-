@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Xml
 import dadb.AdbAuthException
 import dadb.AdbConnectException
 import dadb.AdbConnectionClosedException
@@ -24,11 +25,13 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.StringReader
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.text.Normalizer
 import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -40,6 +43,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import org.xmlpull.v1.XmlPullParser
 
 sealed interface RawCommandStream : AutoCloseable {
   data class ShellV2(val stream: AdbShellStream) : RawCommandStream {
@@ -55,10 +59,29 @@ class AdbClientManager(private val context: Context) {
 
   private val connectionMutex = Mutex()
   private val screenCaptureMutex = Mutex()
+  private val fastShellMutex = Mutex()
   private var activeDadb: Dadb? = null
+  private var fastShellStream: AdbShellStream? = null
   private var lastHost: String? = null
   private var lastPort: Int = 5555
   @Volatile private var rawGzipSupported = true
+  @Volatile private var priorityYieldUntilMs = 0L
+
+  fun markUserInteraction(durationMs: Long = 650L) {
+    val target = System.currentTimeMillis() + durationMs
+    if (target > priorityYieldUntilMs) {
+      priorityYieldUntilMs = target
+    }
+  }
+
+  fun shouldYieldFrameStream(): Boolean {
+    return System.currentTimeMillis() < priorityYieldUntilMs
+  }
+
+  private fun closeFastShellLocked() {
+    runCatching { fastShellStream?.close() }
+    fastShellStream = null
+  }
 
   private fun getOrCreateKeyPair(): AdbKeyPair {
     val privateKeyFile = File(context.filesDir, "adbkey")
@@ -74,6 +97,7 @@ class AdbClientManager(private val context: Context) {
       connectionMutex.withLock {
         runCatching {
           val hadPrevious = activeDadb != null
+          closeFastShellLocked()
           runCatching { activeDadb?.close() }
           activeDadb = null
           if (hadPrevious) {
@@ -148,6 +172,7 @@ class AdbClientManager(private val context: Context) {
           }
           throw (lastError ?: IllegalStateException("Không thể kết nối tới $ip:$port"))
         }.recoverCatching { throwable ->
+          closeFastShellLocked()
           runCatching { activeDadb?.close() }
           activeDadb = null
           throw IllegalStateException(mapAdbErrorToVietnamese(throwable), throwable)
@@ -159,8 +184,9 @@ class AdbClientManager(private val context: Context) {
     withContext(Dispatchers.IO) {
       connectionMutex.withLock {
         lastHost = null
+        closeFastShellLocked()
         runCatching { activeDadb?.shell("pkill -2 screenrecord || killall -2 screenrecord") }
-        runCatching { activeDadb?.shell("rm -f /data/local/tmp/atv_screen.png") }
+        runCatching { activeDadb?.shell("rm -f /data/local/tmp/atv_screen.png /data/local/tmp/atv_ui.xml") }
         runCatching { activeDadb?.close() }
         activeDadb = null
       }
@@ -181,6 +207,7 @@ class AdbClientManager(private val context: Context) {
       if (isClosed && host != null) {
         val reconnected =
           connectionMutex.withLock {
+            closeFastShellLocked()
             runCatching { activeDadb?.close() }
             activeDadb = null
             delay(250)
@@ -191,6 +218,49 @@ class AdbClientManager(private val context: Context) {
       } else {
         throw e
       }
+    }
+  }
+
+  private suspend fun runFastShellCommand(command: String): Pair<Int, String> {
+    return fastShellMutex.withLock {
+      val dadb = requireDadb()
+      if (dadb.supportsFeature("shell_v2")) {
+        try {
+          val stream = fastShellStream ?: dadb.openShell("").also { fastShellStream = it }
+          val marker = "__ATV_END_${System.nanoTime()}__"
+          stream.write("$command; echo $marker:$?\n")
+          val out = StringBuilder()
+          while (true) {
+            when (val packet = stream.read()) {
+              is AdbShellPacket.StdOut -> {
+                val chunk = String(packet.payload, Charsets.UTF_8)
+                out.append(chunk)
+                val markerIdx = out.indexOf(marker)
+                if (markerIdx >= 0) {
+                  val afterMarker = out.substring(markerIdx)
+                  if (afterMarker.contains('\n') || afterMarker.contains('\r')) {
+                    val codeStr = afterMarker.substringAfter(':').trim().lineSequence().firstOrNull().orEmpty()
+                    val code = codeStr.toIntOrNull() ?: 0
+                    val outputBody = out.substring(0, markerIdx).trimEnd('\r', '\n')
+                    return@withLock code to outputBody
+                  }
+                }
+              }
+              is AdbShellPacket.StdError -> {
+                out.append(String(packet.payload, Charsets.UTF_8))
+              }
+              is AdbShellPacket.Exit -> {
+                closeFastShellLocked()
+                break
+              }
+            }
+          }
+        } catch (_: Throwable) {
+          closeFastShellLocked()
+        }
+      }
+      val resp = withReconnect { it.shell(command) }
+      resp.exitCode to resp.allOutput
     }
   }
 
@@ -214,26 +284,29 @@ class AdbClientManager(private val context: Context) {
 
   suspend fun sendKeyEvent(keyCode: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
+      markUserInteraction(650L)
       runCatching {
-        val resp = withReconnect { it.shell("input keyevent $keyCode") }
-        if (resp.exitCode != 0) {
-          throw IllegalStateException("TV từ chối phím lệnh (mã ${resp.exitCode}): ${resp.allOutput}")
+        val (exitCode, output) = runFastShellCommand("input keyevent $keyCode")
+        if (exitCode != 0) {
+          throw IllegalStateException("TV từ chối phím lệnh (mã $exitCode): $output")
         }
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
     }
 
   suspend fun sendTap(x: Int, y: Int): Result<Unit> =
     withContext(Dispatchers.IO) {
+      markUserInteraction(750L)
       runCatching {
-        val resp = withReconnect { it.shell("input tap $x $y") }
-        if (resp.exitCode != 0) {
-          throw IllegalStateException("Không thể chạm tại ($x, $y): ${resp.allOutput}")
+        val (exitCode, output) = runFastShellCommand("input tap $x $y")
+        if (exitCode != 0) {
+          throw IllegalStateException("Không thể chạm tại ($x, $y): $output")
         }
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
     }
 
   suspend fun clearBackgroundApps(): Result<String> =
     withContext(Dispatchers.IO) {
+      markUserInteraction(650L)
       runCatching {
         withReconnect { dadb ->
           val resp = dadb.shell("am kill-all")
@@ -248,9 +321,11 @@ class AdbClientManager(private val context: Context) {
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
     }
 
-  suspend fun captureTvScreenBitmap(): Result<Bitmap> =
+  suspend fun captureTvScreenBitmap(highRes: Boolean = true): Result<Bitmap> =
     withContext(Dispatchers.IO) {
       screenCaptureMutex.withLock {
+        val targetMaxDim = if (highRes) 1280 else 960
+        val targetConfig = if (highRes) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
         val localFile = File(context.cacheDir, "tv_screen_capture.png")
         runCatching {
           withReconnect { dadb ->
@@ -258,7 +333,10 @@ class AdbClientManager(private val context: Context) {
             if (rawGzipSupported) {
               val gzBytes = runCatching { readCommandStdoutBytes(dadb, "screencap | gzip -1") }.getOrNull()
               if (gzBytes != null && isGzipHeader(gzBytes)) {
-                val rawBmp = runCatching { decodeGzipRawScreencap(gzBytes, maxDimension = 1280) }.getOrNull()
+                val rawBmp =
+                  runCatching {
+                    decodeGzipRawScreencap(gzBytes, maxDimension = targetMaxDim, config = targetConfig)
+                  }.getOrNull()
                 if (rawBmp != null) {
                   return@withReconnect rawBmp
                 }
@@ -269,7 +347,11 @@ class AdbClientManager(private val context: Context) {
             // 2. Luồng PNG trực tiếp qua shell_v2 hoặc exec (không cần ghi file tạm)
             val pngBytes = runCatching { readCommandStdoutBytes(dadb, "screencap -p") }.getOrNull()
             if (pngBytes != null && isPngHeader(pngBytes)) {
-              return@withReconnect decodeSampledBitmapFromBytes(pngBytes, maxDimension = 1280)
+              return@withReconnect decodeSampledBitmapFromBytes(
+                pngBytes,
+                maxDimension = targetMaxDim,
+                config = targetConfig,
+              )
                 ?: throw IllegalStateException("Không giải mã được khung hình trực tiếp từ TV.")
             }
 
@@ -288,7 +370,11 @@ class AdbClientManager(private val context: Context) {
                 throw IllegalStateException("Không tải được ảnh màn hình TV: ${pullResult.reason}")
             }
 
-            decodeSampledBitmapFromFile(localFile.absolutePath, maxDimension = 1280)
+            decodeSampledBitmapFromFile(
+              localFile.absolutePath,
+              maxDimension = targetMaxDim,
+              config = targetConfig,
+            )
               ?: throw IllegalStateException("Không giải mã được khung hình màn hình TV.")
           }
         }.also {
@@ -326,7 +412,11 @@ class AdbClientManager(private val context: Context) {
     return bytes.size >= 10 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()
   }
 
-  private fun decodeGzipRawScreencap(gzBytes: ByteArray, maxDimension: Int): Bitmap? {
+  private fun decodeGzipRawScreencap(
+    gzBytes: ByteArray,
+    maxDimension: Int,
+    config: Bitmap.Config,
+  ): Bitmap? {
     val raw =
       GZIPInputStream(ByteArrayInputStream(gzBytes)).use { gz ->
         gz.readBytes()
@@ -348,7 +438,13 @@ class AdbClientManager(private val context: Context) {
     fullBitmap.copyPixelsFromBuffer(ByteBuffer.wrap(raw, headerSize, expectedPixelBytes.toInt()))
 
     val maxSide = maxOf(width, height)
-    if (maxSide <= maxDimension) return fullBitmap
+    if (maxSide <= maxDimension) {
+      return if (config == Bitmap.Config.ARGB_8888) {
+        fullBitmap
+      } else {
+        fullBitmap.copy(config, false).also { fullBitmap.recycle() }
+      }
+    }
 
     val scale = maxDimension.toFloat() / maxSide.toFloat()
     val scaledW = (width * scale).toInt().coerceAtLeast(1)
@@ -357,7 +453,11 @@ class AdbClientManager(private val context: Context) {
     if (scaled !== fullBitmap) {
       fullBitmap.recycle()
     }
-    return scaled
+    return if (config == Bitmap.Config.ARGB_8888) {
+      scaled
+    } else {
+      scaled.copy(config, false).also { scaled.recycle() }
+    }
   }
 
   private fun readIntLe(data: ByteArray, offset: Int): Int {
@@ -387,24 +487,32 @@ class AdbClientManager(private val context: Context) {
     return sample.coerceAtLeast(1)
   }
 
-  private fun decodeSampledBitmapFromBytes(bytes: ByteArray, maxDimension: Int): Bitmap? {
+  private fun decodeSampledBitmapFromBytes(
+    bytes: ByteArray,
+    maxDimension: Int,
+    config: Bitmap.Config,
+  ): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     val opts =
       BitmapFactory.Options().apply {
         inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
-        inPreferredConfig = Bitmap.Config.ARGB_8888
+        inPreferredConfig = config
       }
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
   }
 
-  private fun decodeSampledBitmapFromFile(path: String, maxDimension: Int): Bitmap? {
+  private fun decodeSampledBitmapFromFile(
+    path: String,
+    maxDimension: Int,
+    config: Bitmap.Config,
+  ): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
     val opts =
       BitmapFactory.Options().apply {
         inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
-        inPreferredConfig = Bitmap.Config.ARGB_8888
+        inPreferredConfig = config
       }
     return BitmapFactory.decodeFile(path, opts)
   }
@@ -412,43 +520,186 @@ class AdbClientManager(private val context: Context) {
   suspend fun isTvTextInputFocused(): Boolean =
     withContext(Dispatchers.IO) {
       runCatching {
-        val out =
-          requireDadb()
-            .shell("dumpsys input_method | grep -E 'inputType=|mInputStarted=|mStartedInputConnection=|mShowRequested=|mIsInputViewShown='")
-            .output
+        val (_, out) =
+          runFastShellCommand(
+            "dumpsys input_method | grep -E 'inputType=|mInputStarted=|mStartedInputConnection=|mShowRequested=|mIsInputViewShown=|isInputViewShown=|mInputShown='"
+          )
         val inputTypeMatch = Regex("inputType=0x([0-9a-fA-F]+)").find(out)
         val inputTypeVal = inputTypeMatch?.groupValues?.getOrNull(1)?.toLongOrNull(16) ?: 0L
         val hasInputActive =
           out.contains("mInputStarted=true") ||
             out.contains("mStartedInputConnection=true") ||
             out.contains("mShowRequested=true") ||
-            out.contains("mIsInputViewShown=true")
+            out.contains("mIsInputViewShown=true") ||
+            out.contains("isInputViewShown=true") ||
+            out.contains("mInputShown=true")
         inputTypeVal != 0L && hasInputActive
       }.getOrDefault(false)
     }
 
-  suspend fun sendTextToTv(rawText: String, pressEnter: Boolean): Result<Unit> =
+  suspend fun hideTvOnScreenKeyboard(): Boolean =
     withContext(Dispatchers.IO) {
       runCatching {
-        withReconnect { dadb ->
-          val escaped =
-            rawText
-              .replace("\\", "\\\\")
-              .replace("\"", "\\\"")
-              .replace("'", "\\'")
-              .replace(" ", "%s")
-              .replace("&", "\\&")
-              .replace("<", "\\<")
-              .replace(">", "\\>")
-              .replace("(", "\\(")
-              .replace(")", "\\)")
-              .replace(";", "\\;")
-          val resp = dadb.shell("input text \"$escaped\"")
-          if (resp.exitCode != 0) {
-            throw IllegalStateException("Không thể nhập chữ lên TV: ${resp.allOutput}")
+        val (_, out) =
+          runFastShellCommand(
+            "dumpsys input_method | grep -E 'mIsInputViewShown=|isInputViewShown=|mInputShown=|mShowRequested='"
+          )
+        val isShown =
+          Regex("""(mIsInputViewShown|isInputViewShown|mInputShown)\s*=\s*true""").containsMatchIn(out)
+        if (isShown) {
+          markUserInteraction(500L)
+          runFastShellCommand("input keyevent 4")
+          true
+        } else {
+          false
+        }
+      }.getOrDefault(false)
+    }
+
+  suspend fun readFocusedTvInputText(): String? =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        markUserInteraction(800L)
+        val (_, xmlOut) =
+          runFastShellCommand(
+            "(uiautomator dump --compressed /data/local/tmp/atv_ui.xml >/dev/null 2>&1 || uiautomator dump /data/local/tmp/atv_ui.xml >/dev/null 2>&1) && cat /data/local/tmp/atv_ui.xml"
+          )
+        val xmlStart = xmlOut.indexOf("<?xml").takeIf { it >= 0 } ?: xmlOut.indexOf("<hierarchy")
+        if (xmlStart < 0) return@runCatching null
+        parseFocusedInputTextFromHierarchyXml(xmlOut.substring(xmlStart))
+      }.getOrNull()
+    }
+
+  private fun parseFocusedInputTextFromHierarchyXml(xml: String): String? {
+    val parser = Xml.newPullParser()
+    parser.setInput(StringReader(xml))
+
+    var focusedEditableText: String? = null
+    var searchEditableText: String? = null
+
+    var event = parser.eventType
+    while (event != XmlPullParser.END_DOCUMENT) {
+      if (event == XmlPullParser.START_TAG && parser.name == "node") {
+        val isFocused = parser.getAttributeValue(null, "focused") == "true"
+        val isPassword = parser.getAttributeValue(null, "password") == "true"
+        val isShowingHint = parser.getAttributeValue(null, "showing-hint") == "true"
+        val cls = parser.getAttributeValue(null, "class").orEmpty()
+        val resId = parser.getAttributeValue(null, "resource-id").orEmpty().lowercase()
+        val hint = parser.getAttributeValue(null, "hint").orEmpty()
+        val rawText = parser.getAttributeValue(null, "text").orEmpty()
+
+        val looksEditable =
+          cls.contains("EditText", ignoreCase = true) ||
+            cls.contains("SearchView", ignoreCase = true) ||
+            cls.contains("AutoComplete", ignoreCase = true) ||
+            resId.contains("search_src_text") ||
+            resId.contains("lb_search_text_editor") ||
+            resId.contains("search_edit") ||
+            resId.contains("search_bar") ||
+            resId.contains("query")
+
+        if (looksEditable && !isPassword) {
+          val cleanText =
+            if (isShowingHint || (hint.isNotEmpty() && rawText == hint)) "" else rawText
+          if (isFocused) {
+            focusedEditableText = cleanText
+            break
+          } else if (searchEditableText == null && cleanText.isNotEmpty()) {
+            searchEditableText = cleanText
           }
-          if (pressEnter) {
-            dadb.shell("input keyevent 66")
+        }
+      }
+      event = parser.next()
+    }
+    return focusedEditableText ?: searchEditableText
+  }
+
+  private fun normalizeForAdbInput(text: String): String {
+    val nfc = Normalizer.normalize(text, Normalizer.Form.NFC)
+      .replace('đ', 'd')
+      .replace('Đ', 'D')
+    val decomposed = Normalizer.normalize(nfc, Normalizer.Form.NFD)
+    return decomposed.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+  }
+
+  private fun escapeForAdbInputText(asciiText: String): String {
+    val sb = StringBuilder(asciiText.length * 2)
+    for (ch in asciiText) {
+      when (ch) {
+        ' ' -> sb.append("%s")
+        '\\', '"', '\'', '&', '<', '>', '(', ')', ';', '|', '$', '`', '*', '?', '~', '!' -> {
+          sb.append('\\').append(ch)
+        }
+        else -> {
+          if (ch.code in 33..126) {
+            sb.append(ch)
+          }
+        }
+      }
+    }
+    return sb.toString()
+  }
+
+  suspend fun syncTextDiffToTv(
+    previousText: String,
+    currentText: String,
+    pressEnter: Boolean = false,
+  ): Result<Unit> =
+    withContext(Dispatchers.IO) {
+      markUserInteraction(650L)
+      runCatching {
+        val prevAscii = normalizeForAdbInput(previousText)
+        val currAscii = normalizeForAdbInput(currentText)
+
+        val minLen = minOf(prevAscii.length, currAscii.length)
+        var commonPrefix = 0
+        while (commonPrefix < minLen && prevAscii[commonPrefix] == currAscii[commonPrefix]) {
+          commonPrefix++
+        }
+
+        val deletesNeeded = prevAscii.length - commonPrefix
+        val toInsert = currAscii.substring(commonPrefix)
+
+        val cmds = mutableListOf<String>()
+        if (deletesNeeded > 0) {
+          val dels = List(deletesNeeded.coerceAtMost(80)) { "67" }.joinToString(" ")
+          cmds.add("input keyevent $dels")
+        }
+        if (toInsert.isNotEmpty()) {
+          val escaped = escapeForAdbInputText(toInsert)
+          if (escaped.isNotEmpty()) {
+            cmds.add("input text \"$escaped\"")
+          }
+        }
+        if (pressEnter) {
+          cmds.add("input keyevent 66")
+        }
+
+        if (cmds.isNotEmpty()) {
+          val combined = cmds.joinToString(" && ")
+          val (exitCode, output) = runFastShellCommand(combined)
+          if (exitCode != 0) {
+            throw IllegalStateException("Không thể đồng bộ chữ lên TV: $output")
+          }
+        }
+      }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
+    }
+
+  suspend fun sendTextToTv(rawText: String, pressEnter: Boolean): Result<Unit> =
+    withContext(Dispatchers.IO) {
+      markUserInteraction(650L)
+      runCatching {
+        val ascii = normalizeForAdbInput(rawText)
+        val escaped = escapeForAdbInputText(ascii)
+        val cmd =
+          buildList {
+            if (escaped.isNotEmpty()) add("input text \"$escaped\"")
+            if (pressEnter) add("input keyevent 66")
+          }.joinToString(" && ")
+        if (cmd.isNotEmpty()) {
+          val (exitCode, output) = runFastShellCommand(cmd)
+          if (exitCode != 0) {
+            throw IllegalStateException("Không thể nhập chữ lên TV: $output")
           }
         }
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
