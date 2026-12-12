@@ -1,6 +1,7 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -8,7 +9,9 @@ import com.example.data.AdbClientManager
 import com.example.data.ApkInstallState
 import com.example.data.AppFilterMode
 import com.example.data.DiscoveredTvDevice
+import com.example.data.FileTransferState
 import com.example.data.RemoteKeyEvent
+import com.example.data.RemoteTvFile
 import com.example.data.SavedTvDevice
 import com.example.data.ShellEntry
 import com.example.data.TvAppInfo
@@ -17,6 +20,8 @@ import com.example.data.TvPreferencesRepository
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -25,6 +30,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class TvRemoteViewModel(application: Application) : AndroidViewModel(application) {
@@ -53,10 +59,23 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
   private val _localSubnetHint = MutableStateFlow<String?>(adbClient.detectLocalSubnetPrefix())
   val localSubnetHint: StateFlow<String?> = _localSubnetHint.asStateFlow()
 
-  private val _allApps = MutableStateFlow<List<TvAppInfo>>(emptyList())
-  private val _appSearchQuery = MutableStateFlow("")
-  val appSearchQuery: StateFlow<String> = _appSearchQuery.asStateFlow()
+  // Màn hình TV trực tiếp
+  private val _tvScreenBitmap = MutableStateFlow<Bitmap?>(null)
+  val tvScreenBitmap: StateFlow<Bitmap?> = _tvScreenBitmap.asStateFlow()
 
+  private val _isMirroringLive = MutableStateFlow(false)
+  val isMirroringLive: StateFlow<Boolean> = _isMirroringLive.asStateFlow()
+
+  private val _isCapturingFrame = MutableStateFlow(false)
+  val isCapturingFrame: StateFlow<Boolean> = _isCapturingFrame.asStateFlow()
+
+  private val _mirrorError = MutableStateFlow<String?>(null)
+  val mirrorError: StateFlow<String?> = _mirrorError.asStateFlow()
+
+  private var liveMirrorJob: Job? = null
+
+  // Ứng dụng TV (đã bỏ ô tìm kiếm, chỉ giữ lọc gọn)
+  private val _allApps = MutableStateFlow<List<TvAppInfo>>(emptyList())
   private val _appFilterMode = MutableStateFlow(AppFilterMode.USER)
   val appFilterMode: StateFlow<AppFilterMode> = _appFilterMode.asStateFlow()
 
@@ -67,26 +86,32 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
   val busyPackage: StateFlow<String?> = _busyPackage.asStateFlow()
 
   val filteredApps: StateFlow<List<TvAppInfo>> =
-    combine(_allApps, _appSearchQuery, _appFilterMode) { apps, query, filter ->
-      val q = query.trim().lowercase(Locale.getDefault())
+    combine(_allApps, _appFilterMode) { apps, filter ->
       apps.filter { app ->
-        val matchesFilter =
-          when (filter) {
-            AppFilterMode.ALL -> true
-            AppFilterMode.USER -> !app.isSystem
-            AppFilterMode.SYSTEM -> app.isSystem
-            AppFilterMode.DISABLED -> !app.isEnabled
-          }
-        val matchesQuery =
-          q.isEmpty() ||
-            app.packageName.lowercase(Locale.getDefault()).contains(q) ||
-            app.displayName.lowercase(Locale.getDefault()).contains(q)
-        matchesFilter && matchesQuery
+        when (filter) {
+          AppFilterMode.ALL -> true
+          AppFilterMode.USER -> !app.isSystem
+          AppFilterMode.SYSTEM -> app.isSystem
+          AppFilterMode.DISABLED -> !app.isEnabled
+        }
       }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
   private val _apkInstallState = MutableStateFlow<ApkInstallState>(ApkInstallState.Idle)
   val apkInstallState: StateFlow<ApkInstallState> = _apkInstallState.asStateFlow()
+
+  // Truyền tải file
+  private val _fileTransferState = MutableStateFlow<FileTransferState>(FileTransferState.Idle)
+  val fileTransferState: StateFlow<FileTransferState> = _fileTransferState.asStateFlow()
+
+  private val _remoteDir = MutableStateFlow("/sdcard/Download")
+  val remoteDir: StateFlow<String> = _remoteDir.asStateFlow()
+
+  private val _remoteFiles = MutableStateFlow<List<RemoteTvFile>>(emptyList())
+  val remoteFiles: StateFlow<List<RemoteTvFile>> = _remoteFiles.asStateFlow()
+
+  private val _isLoadingRemoteFiles = MutableStateFlow(false)
+  val isLoadingRemoteFiles: StateFlow<Boolean> = _isLoadingRemoteFiles.asStateFlow()
 
   private val _shellEntries = MutableStateFlow<List<ShellEntry>>(emptyList())
   val shellEntries: StateFlow<List<ShellEntry>> = _shellEntries.asStateFlow()
@@ -98,10 +123,6 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
   val toastMessages = _toastMessages.asSharedFlow()
 
   private var shellIdCounter = 1L
-
-  fun refreshSubnetHint() {
-    _localSubnetHint.value = adbClient.detectLocalSubnetPrefix()
-  }
 
   fun connectToTv(ipRaw: String, portRaw: String, customName: String = "") {
     val ip = ipRaw.trim()
@@ -135,6 +156,7 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
           )
           _toastMessages.tryEmit("Đã kết nối tới $label ($ip:$port)")
           loadInstalledApps()
+          loadRemoteFiles(_remoteDir.value)
         },
         onFailure = { error ->
           val msg = error.message ?: "Không thể kết nối tới $ip:$port"
@@ -146,10 +168,14 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun disconnectTv() {
+    stopLiveMirroring()
     viewModelScope.launch {
       adbClient.disconnect()
       _connectionState.value = TvConnectionState.Disconnected
       _allApps.value = emptyList()
+      _remoteFiles.value = emptyList()
+      _tvScreenBitmap.value = null
+      _mirrorError.value = null
       _toastMessages.tryEmit("Đã ngắt kết nối với TV")
     }
   }
@@ -183,6 +209,79 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
+  // --- Màn hình TV trực tiếp ---
+  fun toggleLiveMirroring() {
+    if (_isMirroringLive.value) {
+      stopLiveMirroring()
+    } else {
+      startLiveMirroring()
+    }
+  }
+
+  fun startLiveMirroring() {
+    if (_connectionState.value !is TvConnectionState.Connected) return
+    if (liveMirrorJob?.isActive == true) return
+    _isMirroringLive.value = true
+    _mirrorError.value = null
+    liveMirrorJob =
+      viewModelScope.launch {
+        while (isActive && _isMirroringLive.value) {
+          _isCapturingFrame.value = true
+          adbClient.captureTvScreenBitmap().fold(
+            onSuccess = { bmp ->
+              _tvScreenBitmap.value = bmp
+              _mirrorError.value = null
+            },
+            onFailure = { err ->
+              _mirrorError.value = err.message ?: "Không đọc được màn hình TV"
+              _isMirroringLive.value = false
+            },
+          )
+          _isCapturingFrame.value = false
+          if (_isMirroringLive.value) {
+            delay(750)
+          }
+        }
+      }
+  }
+
+  fun stopLiveMirroring() {
+    _isMirroringLive.value = false
+    liveMirrorJob?.cancel()
+    liveMirrorJob = null
+    _isCapturingFrame.value = false
+  }
+
+  fun captureSingleFrame() {
+    if (_connectionState.value !is TvConnectionState.Connected || _isCapturingFrame.value) return
+    viewModelScope.launch {
+      _isCapturingFrame.value = true
+      _mirrorError.value = null
+      adbClient.captureTvScreenBitmap().fold(
+        onSuccess = { bmp -> _tvScreenBitmap.value = bmp },
+        onFailure = { err -> _mirrorError.value = err.message ?: "Lỗi chụp màn hình TV" },
+      )
+      _isCapturingFrame.value = false
+    }
+  }
+
+  fun sendScreenTap(normalizedX: Float, normalizedY: Float) {
+    val state = _connectionState.value as? TvConnectionState.Connected ?: return
+    val x = (normalizedX.coerceIn(0f, 1f) * state.device.tvWidth).toInt()
+    val y = (normalizedY.coerceIn(0f, 1f) * state.device.tvHeight).toInt()
+    viewModelScope.launch {
+      adbClient.sendTap(x, y).fold(
+        onSuccess = {
+          delay(250)
+          if (!_isMirroringLive.value) {
+            captureSingleFrame()
+          }
+        },
+        onFailure = { err -> _toastMessages.tryEmit(err.message ?: "Không gửi được thao tác chạm") },
+      )
+    }
+  }
+
   fun sendRemoteKey(key: RemoteKeyEvent) {
     viewModelScope.launch {
       adbClient.sendKeyEvent(key.keyCode).onFailure { err ->
@@ -202,10 +301,6 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
         onFailure = { err -> _toastMessages.tryEmit(err.message ?: "Lỗi gửi chữ lên TV") },
       )
     }
-  }
-
-  fun updateAppSearch(query: String) {
-    _appSearchQuery.value = query
   }
 
   fun updateAppFilter(mode: AppFilterMode) {
@@ -319,10 +414,73 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
     _apkInstallState.value = ApkInstallState.Idle
   }
 
+  // --- Truyền tải file ---
+  fun changeRemoteDir(dir: String) {
+    _remoteDir.value = dir
+    loadRemoteFiles(dir)
+  }
+
+  fun loadRemoteFiles(dir: String = _remoteDir.value) {
+    if (_connectionState.value !is TvConnectionState.Connected) return
+    viewModelScope.launch {
+      _isLoadingRemoteFiles.value = true
+      adbClient.listRemoteFiles(dir).fold(
+        onSuccess = { files -> _remoteFiles.value = files },
+        onFailure = { err ->
+          _toastMessages.tryEmit(err.message ?: "Không đọc được thư mục trên TV")
+        },
+      )
+      _isLoadingRemoteFiles.value = false
+    }
+  }
+
+  fun pushFileToTv(uri: Uri) {
+    if (_connectionState.value !is TvConnectionState.Connected) {
+      _fileTransferState.value =
+        FileTransferState.Failure("Vui lòng kết nối Android TV trước khi truyền file.")
+      return
+    }
+    val targetDir = _remoteDir.value
+    viewModelScope.launch {
+      _fileTransferState.value = FileTransferState.Transferring("Đang chuẩn bị file...")
+      adbClient.pushFileFromUri(uri, targetDir) { fileName, sizeMb ->
+        _fileTransferState.value =
+          FileTransferState.Transferring("Đang gửi \"$fileName\" ($sizeMb) sang TV...")
+      }.fold(
+        onSuccess = { msg ->
+          _fileTransferState.value = FileTransferState.Success(msg)
+          loadRemoteFiles(targetDir)
+        },
+        onFailure = { err ->
+          _fileTransferState.value =
+            FileTransferState.Failure(err.message ?: "Không thể truyền file sang TV.")
+        },
+      )
+    }
+  }
+
+  fun pullFileFromTv(remotePath: String, destUri: Uri) {
+    if (_connectionState.value !is TvConnectionState.Connected) return
+    val name = remotePath.substringAfterLast('/')
+    viewModelScope.launch {
+      _fileTransferState.value = FileTransferState.Transferring("Đang tải \"$name\" từ TV về máy...")
+      adbClient.pullFileToUri(remotePath, destUri).fold(
+        onSuccess = { msg -> _fileTransferState.value = FileTransferState.Success(msg) },
+        onFailure = { err ->
+          _fileTransferState.value =
+            FileTransferState.Failure(err.message ?: "Không thể tải file từ TV.")
+        },
+      )
+    }
+  }
+
+  fun resetFileTransferState() {
+    _fileTransferState.value = FileTransferState.Idle
+  }
+
   fun runShellCommand(rawCommand: String) {
     val cmd = rawCommand.trim()
-    if (cmd.isEmpty()) return
-    if (_isRunningShell.value) return
+    if (cmd.isEmpty() || _isRunningShell.value) return
 
     viewModelScope.launch {
       _isRunningShell.value = true
@@ -362,6 +520,7 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
 
   override fun onCleared() {
     super.onCleared()
+    stopLiveMirroring()
     viewModelScope.launch { adbClient.disconnect() }
   }
 

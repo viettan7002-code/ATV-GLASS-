@@ -1,6 +1,8 @@
 package com.example.data
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import dadb.AdbAuthException
@@ -12,7 +14,9 @@ import dadb.AdbShellResponse
 import dadb.AdbTimeoutException
 import dadb.Dadb
 import dadb.InstallResult
+import dadb.SyncResult
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -31,9 +35,8 @@ import kotlinx.coroutines.withContext
 class AdbClientManager(private val context: Context) {
 
   private val connectionMutex = Mutex()
+  private val screenCaptureMutex = Mutex()
   private var activeDadb: Dadb? = null
-  private var currentIp: String = ""
-  private var currentPort: Int = 5555
 
   private fun getOrCreateKeyPair(): AdbKeyPair {
     val privateKeyFile = File(context.filesDir, "adbkey")
@@ -54,8 +57,6 @@ class AdbClientManager(private val context: Context) {
           val keyPair = getOrCreateKeyPair()
           val dadb = Dadb.create(ip, port, keyPair)
           activeDadb = dadb
-          currentIp = ip
-          currentPort = port
 
           val model = dadb.shell("getprop ro.product.model").output.trim().ifEmpty { "Android TV" }
           val manufacturer =
@@ -71,7 +72,11 @@ class AdbClientManager(private val context: Context) {
               .firstOrNull { it.contains("Physical size:") }
               ?.substringAfter("Physical size:")
               ?.trim()
-              ?: "Không rõ"
+              ?: "1920x1080"
+
+          val dims = wmSize.split("x")
+          val tvW = dims.getOrNull(0)?.trim()?.toIntOrNull() ?: 1920
+          val tvH = dims.getOrNull(1)?.trim()?.toIntOrNull() ?: 1080
 
           TvDeviceInfo(
             ip = ip,
@@ -81,6 +86,8 @@ class AdbClientManager(private val context: Context) {
             androidVersion = androidVer,
             sdkVersion = sdkVer,
             resolution = wmSize,
+            tvWidth = tvW,
+            tvHeight = tvH,
           )
         }.recoverCatching { throwable ->
           activeDadb?.close()
@@ -93,6 +100,7 @@ class AdbClientManager(private val context: Context) {
   suspend fun disconnect() =
     withContext(Dispatchers.IO) {
       connectionMutex.withLock {
+        runCatching { activeDadb?.shell("rm -f /data/local/tmp/atv_screen.png") }
         runCatching { activeDadb?.close() }
         activeDadb = null
       }
@@ -112,6 +120,45 @@ class AdbClientManager(private val context: Context) {
           throw IllegalStateException("TV từ chối phím lệnh (mã ${resp.exitCode}): ${resp.allOutput}")
         }
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
+    }
+
+  suspend fun sendTap(x: Int, y: Int): Result<Unit> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val dadb = requireDadb()
+        val resp = dadb.shell("input tap $x $y")
+        if (resp.exitCode != 0) {
+          throw IllegalStateException("Không thể chạm tại ($x, $y): ${resp.allOutput}")
+        }
+      }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
+    }
+
+  suspend fun captureTvScreenBitmap(): Result<Bitmap> =
+    withContext(Dispatchers.IO) {
+      screenCaptureMutex.withLock {
+        val localFile = File(context.cacheDir, "tv_screen_capture.png")
+        runCatching {
+          val dadb = requireDadb()
+          val remotePath = "/data/local/tmp/atv_screen.png"
+          val capResp = dadb.shell("screencap -p $remotePath")
+          if (capResp.exitCode != 0) {
+            throw IllegalStateException(
+              "Không chụp được màn hình TV: ${capResp.allOutput.ifBlank { "Lỗi screencap" }}"
+            )
+          }
+
+          when (val pullResult = dadb.pull(localFile, remotePath)) {
+            is SyncResult.Success -> Unit
+            is SyncResult.Failure ->
+              throw IllegalStateException("Không tải được ảnh màn hình TV: ${pullResult.reason}")
+          }
+
+          BitmapFactory.decodeFile(localFile.absolutePath)
+            ?: throw IllegalStateException("Không giải mã được khung hình màn hình TV.")
+        }.also {
+          localFile.delete()
+        }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
+      }
     }
 
   suspend fun sendTextToTv(rawText: String, pressEnter: Boolean): Result<Unit> =
@@ -264,7 +311,7 @@ class AdbClientManager(private val context: Context) {
       var tempFile: File? = null
       runCatching {
         val dadb = requireDadb()
-        val fileName = resolveFileName(uri)
+        val fileName = resolveFileName(uri, "ung_dung.apk")
         val temp = File(context.cacheDir, "remote_install_${System.currentTimeMillis()}.apk")
         tempFile = temp
 
@@ -282,6 +329,92 @@ class AdbClientManager(private val context: Context) {
         }
       }.also {
         tempFile?.delete()
+      }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
+    }
+
+  suspend fun pushFileFromUri(
+    uri: Uri,
+    remoteDir: String,
+    onProgress: (fileName: String, sizeMb: String) -> Unit,
+  ): Result<String> =
+    withContext(Dispatchers.IO) {
+      var tempFile: File? = null
+      runCatching {
+        val dadb = requireDadb()
+        val fileName = resolveFileName(uri, "tep_gui_${System.currentTimeMillis()}").replace("/", "_")
+        val temp = File(context.cacheDir, "push_${System.currentTimeMillis()}_$fileName")
+        tempFile = temp
+
+        context.contentResolver.openInputStream(uri)?.use { input ->
+          FileOutputStream(temp).use { output -> input.copyTo(output) }
+        } ?: throw IllegalStateException("Không thể đọc file đã chọn từ điện thoại.")
+
+        val sizeMb = String.format("%.2f MB", temp.length() / (1024.0 * 1024.0))
+        onProgress(fileName, sizeMb)
+
+        val cleanDir = remoteDir.trim().trimEnd('/').ifEmpty { "/sdcard/Download" }
+        dadb.shell("mkdir -p \"$cleanDir\"")
+        val remotePath = "$cleanDir/$fileName"
+
+        when (val syncResult = dadb.push(temp, remotePath)) {
+          is SyncResult.Success -> "Đã gửi \"$fileName\" ($sizeMb) tới $remotePath"
+          is SyncResult.Failure ->
+            throw IllegalStateException("Gửi file thất bại: ${syncResult.reason}")
+        }
+      }.also {
+        tempFile?.delete()
+      }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
+    }
+
+  suspend fun listRemoteFiles(remoteDir: String): Result<List<RemoteTvFile>> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val dadb = requireDadb()
+        val cleanDir = remoteDir.trim().trimEnd('/').ifEmpty { "/sdcard/Download" }
+        val resp = dadb.shell("ls -1p \"$cleanDir\"")
+        if (resp.exitCode != 0 && resp.output.isBlank()) {
+          throw IllegalStateException("Không mở được thư mục $cleanDir trên TV")
+        }
+        resp.output
+          .lineSequence()
+          .map { it.trim() }
+          .filter { it.isNotEmpty() && !it.startsWith("ls:") }
+          .map { raw ->
+            val isDir = raw.endsWith("/")
+            val name = raw.removeSuffix("/")
+            RemoteTvFile(
+              name = name,
+              fullPath = "$cleanDir/$name",
+              isDirectory = isDir,
+            )
+          }
+          .sortedWith(compareByDescending<RemoteTvFile> { it.isDirectory }.thenBy { it.name.lowercase() })
+          .take(40)
+          .toList()
+      }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
+    }
+
+  suspend fun pullFileToUri(
+    remotePath: String,
+    destUri: Uri,
+  ): Result<String> =
+    withContext(Dispatchers.IO) {
+      val fileName = remotePath.substringAfterLast('/').ifBlank { "tv_file" }
+      val temp = File(context.cacheDir, "pull_${System.currentTimeMillis()}_$fileName")
+      runCatching {
+        val dadb = requireDadb()
+        when (val syncResult = dadb.pull(temp, remotePath)) {
+          is SyncResult.Success -> Unit
+          is SyncResult.Failure ->
+            throw IllegalStateException("Tải file từ TV thất bại: ${syncResult.reason}")
+        }
+        context.contentResolver.openOutputStream(destUri)?.use { out ->
+          FileInputStream(temp).use { input -> input.copyTo(out) }
+        } ?: throw IllegalStateException("Không ghi được file vào bộ nhớ điện thoại.")
+
+        "Đã tải về \"$fileName\" từ TV!"
+      }.also {
+        temp.delete()
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
     }
 
@@ -350,14 +483,14 @@ class AdbClientManager(private val context: Context) {
       }
     }
 
-  private fun resolveFileName(uri: Uri): String {
+  private fun resolveFileName(uri: Uri, fallback: String): String {
     context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
       val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
       if (nameIndex >= 0 && cursor.moveToFirst()) {
-        return cursor.getString(nameIndex) ?: "ung_dung.apk"
+        return cursor.getString(nameIndex) ?: fallback
       }
     }
-    return uri.lastPathSegment?.substringAfterLast('/') ?: "ung_dung.apk"
+    return uri.lastPathSegment?.substringAfterLast('/') ?: fallback
   }
 
   private fun parsePackageLine(line: String): String? {

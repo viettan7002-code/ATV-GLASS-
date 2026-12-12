@@ -11,13 +11,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -38,11 +41,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -62,9 +70,13 @@ import com.example.ui.theme.AccentCyan
 import com.example.ui.theme.GlassBorderLight
 import com.example.ui.theme.GlassFillDark
 import com.example.ui.theme.GlassFillElevated
+import com.example.ui.theme.StatusConnected
+import com.example.ui.theme.StatusError
+import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import androidx.compose.foundation.clickable
 import com.example.ui.viewmodel.TvRemoteViewModel
 import kotlinx.serialization.Serializable
 
@@ -109,12 +121,21 @@ fun TvRemoteApp(
   val lastIp by viewModel.lastIp.collectAsStateWithLifecycle()
   val lastPort by viewModel.lastPort.collectAsStateWithLifecycle()
 
+  val tvScreenBitmap by viewModel.tvScreenBitmap.collectAsStateWithLifecycle()
+  val isMirroringLive by viewModel.isMirroringLive.collectAsStateWithLifecycle()
+  val isCapturingFrame by viewModel.isCapturingFrame.collectAsStateWithLifecycle()
+  val mirrorError by viewModel.mirrorError.collectAsStateWithLifecycle()
+
   val filteredApps by viewModel.filteredApps.collectAsStateWithLifecycle()
-  val appSearchQuery by viewModel.appSearchQuery.collectAsStateWithLifecycle()
   val appFilterMode by viewModel.appFilterMode.collectAsStateWithLifecycle()
   val isLoadingApps by viewModel.isLoadingApps.collectAsStateWithLifecycle()
   val busyPackage by viewModel.busyPackage.collectAsStateWithLifecycle()
   val apkInstallState by viewModel.apkInstallState.collectAsStateWithLifecycle()
+
+  val fileTransferState by viewModel.fileTransferState.collectAsStateWithLifecycle()
+  val remoteDir by viewModel.remoteDir.collectAsStateWithLifecycle()
+  val remoteFiles by viewModel.remoteFiles.collectAsStateWithLifecycle()
+  val isLoadingRemoteFiles by viewModel.isLoadingRemoteFiles.collectAsStateWithLifecycle()
 
   val shellEntries by viewModel.shellEntries.collectAsStateWithLifecycle()
   val isRunningShell by viewModel.isRunningShell.collectAsStateWithLifecycle()
@@ -240,7 +261,6 @@ fun TvRemoteApp(
         }
 
         Column(modifier = Modifier.weight(1f).fillMaxSize()) {
-          // Thanh trạng thái trên cùng
           Row(
             modifier =
               Modifier
@@ -250,18 +270,76 @@ fun TvRemoteApp(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            Text(
-              text = "ATV Glass",
-              style = MaterialTheme.typography.titleLarge,
-              fontWeight = FontWeight.Bold,
-              color = TextPrimary,
-            )
-            ConnectionStatusPill(
-              isConnected = connectionState is TvConnectionState.Connected,
-              isBusy = connectionState is TvConnectionState.Connecting,
-              statusLabel = statusLabel,
-              onClick = { navigateToTab(ConnectRoute) },
-            )
+            val brandShape = RoundedCornerShape(16.dp)
+            val statusDotColor =
+              when (connectionState) {
+                is TvConnectionState.Connected -> StatusConnected
+                is TvConnectionState.Connecting -> StatusWarning
+                is TvConnectionState.Error,
+                TvConnectionState.Disconnected -> StatusError
+              }
+            Box(
+              modifier =
+                Modifier
+                  .shadow(8.dp, brandShape, ambientColor = Color.Black.copy(alpha = 0.45f))
+                  .clip(brandShape)
+                  .background(
+                    Brush.linearGradient(
+                      colors = listOf(GlassFillElevated, GlassFillDark.copy(alpha = 0.72f))
+                    )
+                  )
+                  .border(
+                    width = 1.dp,
+                    brush =
+                      Brush.linearGradient(
+                        colors = listOf(AccentCyan.copy(alpha = 0.75f), GlassBorderLight)
+                      ),
+                    shape = brandShape,
+                  )
+                  .clickable { navigateToTab(ConnectRoute) }
+                  .padding(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Tv,
+                  contentDescription = null,
+                  tint = AccentCyan,
+                )
+                Text(
+                  text = "ATV Glass",
+                  style = MaterialTheme.typography.titleMedium,
+                  fontWeight = FontWeight.Bold,
+                  color = TextPrimary,
+                )
+                Box(
+                  modifier =
+                    Modifier
+                      .size(14.dp)
+                      .clip(CircleShape)
+                      .background(statusDotColor.copy(alpha = 0.25f)),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Box(
+                    modifier =
+                      Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor),
+                  )
+                }
+              }
+            }
+            if (connectionState !is TvConnectionState.Disconnected) {
+              ConnectionStatusPill(
+                isConnected = connectionState is TvConnectionState.Connected,
+                isBusy = connectionState is TvConnectionState.Connecting,
+                statusLabel = statusLabel,
+                onClick = { navigateToTab(ConnectRoute) },
+              )
+            }
           }
 
           Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -287,6 +365,14 @@ fun TvRemoteApp(
               composable<RemoteRoute> {
                 RemoteScreen(
                   connectionState = connectionState,
+                  tvScreenBitmap = tvScreenBitmap,
+                  isMirroringLive = isMirroringLive,
+                  isCapturingFrame = isCapturingFrame,
+                  mirrorError = mirrorError,
+                  onToggleLiveMirroring = viewModel::toggleLiveMirroring,
+                  onStopMirroring = viewModel::stopLiveMirroring,
+                  onCaptureSingleFrame = viewModel::captureSingleFrame,
+                  onSendScreenTap = viewModel::sendScreenTap,
                   onSendKey = viewModel::sendRemoteKey,
                   onSendText = viewModel::sendTextInput,
                   onGoToConnect = { navigateToTab(ConnectRoute) },
@@ -296,17 +382,24 @@ fun TvRemoteApp(
                 AppsAndApkScreen(
                   connectionState = connectionState,
                   apps = filteredApps,
-                  searchQuery = appSearchQuery,
                   filterMode = appFilterMode,
                   isLoadingApps = isLoadingApps,
                   busyPackage = busyPackage,
                   apkInstallState = apkInstallState,
-                  onSearchChange = viewModel::updateAppSearch,
+                  fileTransferState = fileTransferState,
+                  remoteDir = remoteDir,
+                  remoteFiles = remoteFiles,
+                  isLoadingRemoteFiles = isLoadingRemoteFiles,
                   onFilterChange = viewModel::updateAppFilter,
                   onRefreshApps = viewModel::loadInstalledApps,
                   onPickApkUri = viewModel::installApkFromUri,
                   onResetApkState = viewModel::resetApkState,
                   onTrimAllCaches = viewModel::trimAllTvCaches,
+                  onChangeRemoteDir = viewModel::changeRemoteDir,
+                  onRefreshRemoteFiles = { viewModel.loadRemoteFiles() },
+                  onPushFileUri = viewModel::pushFileToTv,
+                  onPullRemoteFile = viewModel::pullFileFromTv,
+                  onResetFileTransferState = viewModel::resetFileTransferState,
                   onLaunchApp = viewModel::launchApp,
                   onToggleFreeze = viewModel::toggleAppFreeze,
                   onClearAppCache = viewModel::clearAppCacheAndData,

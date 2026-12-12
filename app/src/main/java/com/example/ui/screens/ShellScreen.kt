@@ -53,7 +53,7 @@ import com.example.ui.components.CollapsibleGuideCard
 import com.example.ui.components.ConfirmDangerDialog
 import com.example.ui.components.GlassActionButton
 import com.example.ui.components.GlassCard
-import com.example.ui.components.SectionHeaderWithHelp
+import com.example.ui.components.HelpQuestionButton
 import com.example.ui.theme.AccentCyan
 import com.example.ui.theme.GlassBorderLight
 import com.example.ui.theme.GlassFillBase
@@ -118,49 +118,6 @@ fun ShellScreen(
       contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
       verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-      item {
-        SectionHeaderWithHelp(
-          title = "Bảng lệnh ADB Shell",
-          subtitle = "Thực thi dòng lệnh Linux trực tiếp trên Android TV",
-          helpTitle = "Hướng dẫn chạy lệnh Shell",
-          helpSteps =
-            listOf(
-              "Nếu mới làm quen, hãy chạm vào các nút 'Lệnh nhanh an toàn' (như Bộ nhớ, RAM trống, IP TV) để kiểm tra tình trạng TV.",
-              "Bạn có thể tự gõ các lệnh ADB shell hợp lệ (không cần gõ chữ 'adb shell' ở đầu, chỉ nhập phần lệnh như: getprop, pm list packages, wm size).",
-              "Kết quả trả về gồm mã thoát (exit=0 là thành công) và nội dung văn bản có thể bôi đen để sao chép.",
-            ),
-          helpSafetyNote =
-            "CẢNH BÁO: Tránh tự chạy các lệnh xóa file (rm -rf), đổi phân giải sai (wm size quá lớn) hoặc sửa thiết lập hệ thống nếu chưa hiểu rõ hậu quả.",
-          helpTestTag = "help_shell_button",
-        )
-      }
-
-      if (!isConnected) {
-        item {
-          GlassCard(modifier = Modifier.fillMaxWidth()) {
-            Text(
-              text = "Chưa kết nối với TV",
-              style = MaterialTheme.typography.titleMedium,
-              color = StatusWarning,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-              text = "Hãy kết nối tới Android TV qua IP:5555 để gửi lệnh Shell.",
-              style = MaterialTheme.typography.bodyMedium,
-              color = TextSecondary,
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            GlassActionButton(
-              onClick = onGoToConnect,
-              accent = true,
-              modifier = Modifier.fillMaxWidth().testTag("shell_goto_connect_button"),
-            ) {
-              Text("Đi tới màn hình Kết nối", color = TextPrimary, fontWeight = FontWeight.SemiBold)
-            }
-          }
-        }
-      }
-
       // Ô nhập lệnh & Lệnh nhanh
       item {
         GlassCard(modifier = Modifier.fillMaxWidth()) {
@@ -180,16 +137,30 @@ fun ShellScreen(
               )
               Text(text = "Nhập lệnh Shell", style = MaterialTheme.typography.titleMedium)
             }
-            if (entries.isNotEmpty()) {
-              IconButton(
-                onClick = onClearHistory,
-                modifier = Modifier.testTag("clear_shell_history_button"),
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.DeleteSweep,
-                  contentDescription = "Xóa lịch sử kết quả Shell",
-                  tint = TextMuted,
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              HelpQuestionButton(
+                title = "Hướng dẫn chạy lệnh Shell",
+                steps =
+                  listOf(
+                    "Nếu mới làm quen, hãy chạm vào các nút 'Lệnh nhanh gợi ý' (như Bộ nhớ, RAM trống, IP TV) để kiểm tra tình trạng TV.",
+                    "Bạn có thể tự gõ các lệnh shell hợp lệ (không cần gõ chữ 'adb shell' ở đầu, chỉ nhập phần lệnh như: getprop, pm list packages, wm size).",
+                    "Kết quả trả về gồm mã thoát (exit=0 là thành công) và nội dung văn bản có thể bôi đen để sao chép.",
+                  ),
+                safetyNote =
+                  "CẢNH BÁO: Tránh tự chạy các lệnh xóa file (rm -rf), đổi phân giải sai (wm size quá lớn) hoặc sửa thiết lập hệ thống nếu chưa hiểu rõ hậu quả.",
+                testTag = "help_shell_button",
+              )
+              if (entries.isNotEmpty()) {
+                IconButton(
+                  onClick = onClearHistory,
+                  modifier = Modifier.testTag("clear_shell_history_button"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.DeleteSweep,
+                    contentDescription = "Xóa lịch sử kết quả Shell",
+                    tint = TextMuted,
+                  )
+                }
               }
             }
           }

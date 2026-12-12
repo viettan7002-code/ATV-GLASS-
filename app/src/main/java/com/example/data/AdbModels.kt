@@ -24,6 +24,8 @@ data class TvDeviceInfo(
   val androidVersion: String,
   val sdkVersion: String,
   val resolution: String,
+  val tvWidth: Int = 1920,
+  val tvHeight: Int = 1080,
 )
 
 sealed interface TvConnectionState {
@@ -44,7 +46,7 @@ enum class AppFilterMode(val label: String) {
   ALL("Tất cả"),
   USER("Người dùng"),
   SYSTEM("Hệ thống"),
-  DISABLED("Đang đóng băng"),
+  DISABLED("Đóng băng"),
 }
 
 sealed interface ApkInstallState {
@@ -54,6 +56,19 @@ sealed interface ApkInstallState {
   data class Success(val fileName: String, val message: String) : ApkInstallState
   data class Failure(val message: String) : ApkInstallState
 }
+
+sealed interface FileTransferState {
+  data object Idle : FileTransferState
+  data class Transferring(val message: String) : FileTransferState
+  data class Success(val message: String) : FileTransferState
+  data class Failure(val message: String) : FileTransferState
+}
+
+data class RemoteTvFile(
+  val name: String,
+  val fullPath: String,
+  val isDirectory: Boolean,
+)
 
 data class ShellEntry(
   val id: Long,
@@ -87,4 +102,5 @@ enum class RemoteKeyEvent(
   MEDIA_PLAY_PAUSE(85, "Phát / Tạm dừng"),
   MEDIA_FAST_FORWARD(90, "Tua tới"),
   APP_SWITCH(187, "Đa nhiệm"),
+  VOICE_ASSIST(231, "Mic / Giọng nói"),
 }

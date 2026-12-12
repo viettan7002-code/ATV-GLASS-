@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,10 +31,13 @@ import androidx.compose.material.icons.rounded.AcUnit
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.InstallMobile
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -42,8 +46,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -59,6 +62,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.ApkInstallState
 import com.example.data.AppFilterMode
+import com.example.data.FileTransferState
+import com.example.data.RemoteTvFile
 import com.example.data.TvAppInfo
 import com.example.data.TvConnectionState
 import com.example.ui.components.CollapsibleGuideCard
@@ -66,7 +71,6 @@ import com.example.ui.components.ConfirmDangerDialog
 import com.example.ui.components.GlassActionButton
 import com.example.ui.components.GlassCard
 import com.example.ui.components.HelpQuestionButton
-import com.example.ui.components.SectionHeaderWithHelp
 import com.example.ui.theme.AccentCyan
 import com.example.ui.theme.AccentIndigo
 import com.example.ui.theme.GlassBorderLight
@@ -86,21 +90,36 @@ private sealed interface PendingAppAction {
   data class Uninstall(val app: TvAppInfo) : PendingAppAction
 }
 
+private val QuickTvFolders =
+  listOf(
+    "/sdcard/Download" to "Download",
+    "/sdcard/Movies" to "Phim",
+    "/sdcard/Pictures" to "Ảnh",
+    "/sdcard/Documents" to "Tài liệu",
+  )
+
 @Composable
 fun AppsAndApkScreen(
   connectionState: TvConnectionState,
   apps: List<TvAppInfo>,
-  searchQuery: String,
   filterMode: AppFilterMode,
   isLoadingApps: Boolean,
   busyPackage: String?,
   apkInstallState: ApkInstallState,
-  onSearchChange: (String) -> Unit,
+  fileTransferState: FileTransferState,
+  remoteDir: String,
+  remoteFiles: List<RemoteTvFile>,
+  isLoadingRemoteFiles: Boolean,
   onFilterChange: (AppFilterMode) -> Unit,
   onRefreshApps: () -> Unit,
   onPickApkUri: (Uri) -> Unit,
   onResetApkState: () -> Unit,
   onTrimAllCaches: () -> Unit,
+  onChangeRemoteDir: (String) -> Unit,
+  onRefreshRemoteFiles: () -> Unit,
+  onPushFileUri: (Uri) -> Unit,
+  onPullRemoteFile: (remotePath: String, destUri: Uri) -> Unit,
+  onResetFileTransferState: () -> Unit,
   onLaunchApp: (String) -> Unit,
   onToggleFreeze: (TvAppInfo) -> Unit,
   onClearAppCache: (String) -> Unit,
@@ -110,11 +129,24 @@ fun AppsAndApkScreen(
 ) {
   val isConnected = connectionState is TvConnectionState.Connected
   var pendingAction by remember { mutableStateOf<PendingAppAction?>(null) }
+  var pendingPullRemotePath by remember { mutableStateOf<String?>(null) }
 
   val apkPickerLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-      if (uri != null) {
-        onPickApkUri(uri)
+      if (uri != null) onPickApkUri(uri)
+    }
+
+  val pushFileLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) onPushFileUri(uri)
+    }
+
+  val pullCreateDocLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { destUri ->
+      val source = pendingPullRemotePath
+      pendingPullRemotePath = null
+      if (destUri != null && source != null) {
+        onPullRemoteFile(source, destUri)
       }
     }
 
@@ -126,14 +158,14 @@ fun AppsAndApkScreen(
           title = if (freezing) "Đóng băng ứng dụng?" else "Mở lại ứng dụng?",
           message =
             if (freezing) {
-              "Ứng dụng ${action.app.packageName} sẽ bị tạm khóa (pm disable-user) và ẩn khỏi màn hình TV. " +
+              "Ứng dụng ${action.app.packageName} sẽ bị tạm khóa (pm disable-user). " +
                 if (action.app.isSystem) {
-                  "CẢNH BÁO: Đây là ứng dụng HỆ THỐNG, đóng băng nhầm gói lõi có thể khiến TV lỗi giao diện!"
+                  "CẢNH BÁO: Đây là ứng dụng HỆ THỐNG, đóng băng nhầm gói lõi có thể khiến TV lỗi!"
                 } else {
-                  "Bạn có thể mở lại bất cứ lúc nào trong mục 'Đang đóng băng'."
+                  "Có thể mở lại ở mục Đóng băng."
                 }
             } else {
-              "Ứng dụng ${action.app.packageName} sẽ được kích hoạt lại bình thường trên TV."
+              "Ứng dụng ${action.app.packageName} sẽ hoạt động bình thường trở lại."
             },
           confirmLabel = if (freezing) "Đóng băng" else "Mở lại",
           onConfirm = {
@@ -147,7 +179,7 @@ fun AppsAndApkScreen(
         ConfirmDangerDialog(
           title = "Xóa bộ nhớ đệm & dữ liệu?",
           message =
-            "Lệnh ADB 'pm clear' sẽ xóa toàn bộ bộ nhớ đệm và dữ liệu đăng nhập của ${action.app.packageName} để giải phóng dung lượng và sửa lỗi treo app. Nếu chỉ muốn dọn file đệm tạm thời mà không mất tài khoản, hãy dùng nút 'Dọn đệm toàn TV' ở phía trên.",
+            "Lệnh 'pm clear' sẽ xóa bộ nhớ đệm và dữ liệu đăng nhập của ${action.app.packageName}.",
           confirmLabel = "Xóa sạch",
           onConfirm = {
             onClearAppCache(action.app.packageName)
@@ -159,13 +191,7 @@ fun AppsAndApkScreen(
       is PendingAppAction.Uninstall -> {
         ConfirmDangerDialog(
           title = "Gỡ cài đặt ứng dụng?",
-          message =
-            "Bạn sắp gỡ ${action.app.packageName} khỏi Android TV. " +
-              if (action.app.isSystem) {
-                "Đây là ứng dụng hệ thống, gỡ nhầm có thể gây mất ổn định hệ điều hành TV."
-              } else {
-                "Thao tác này không thể hoàn tác nếu bạn không có file APK cài lại."
-              },
+          message = "Bạn sắp gỡ ${action.app.packageName} khỏi Android TV.",
           confirmLabel = "Gỡ cài đặt",
           onConfirm = {
             onUninstallApp(action.app.packageName)
@@ -180,55 +206,16 @@ fun AppsAndApkScreen(
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     LazyColumn(
       modifier = Modifier.fillMaxSize().widthIn(max = 640.dp),
-      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-      verticalArrangement = Arrangement.spacedBy(14.dp),
+      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+      // 1. Thẻ Cài APK từ xa + Dọn đệm gọn gàng
       item {
-        SectionHeaderWithHelp(
-          title = "Ứng dụng & Cài APK",
-          subtitle = "Cài APK từ xa, dọn bộ nhớ đệm và đóng băng app TV",
-          helpTitle = "Quản lý Ứng dụng & Đóng băng app",
-          helpSteps =
-            listOf(
-              "Cài APK từ xa: Chọn file .apk trên điện thoại để đẩy thẳng sang TV và cài đặt tự động qua ADB.",
-              "Đóng băng (Freeze): Tạm vô hiệu hóa app quảng cáo hoặc app chạy ngầm gây lag TV mà không cần xóa vĩnh viễn.",
-              "Xóa bộ nhớ đệm: Dùng 'Dọn đệm toàn TV' để giải phóng cache an toàn, hoặc 'Xóa đệm & dữ liệu' riêng từng app bị lỗi.",
-            ),
-          helpSafetyNote =
-            "KHÔNG đóng băng hay gỡ các gói hệ thống quan trọng như com.android.systemui, com.android.settings hoặc Launcher chính của TV nếu chưa cài Launcher thay thế.",
-          helpTestTag = "help_apps_header_button",
-        )
-      }
-
-      if (!isConnected) {
-        item {
-          GlassCard(modifier = Modifier.fillMaxWidth()) {
-            Text(
-              text = "Cần kết nối TV để quản lý ứng dụng",
-              style = MaterialTheme.typography.titleMedium,
-              color = StatusWarning,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-              text = "Hãy kết nối tới Android TV qua IP:5555 để cài APK từ xa và xem danh sách ứng dụng.",
-              style = MaterialTheme.typography.bodyMedium,
-              color = TextSecondary,
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            GlassActionButton(
-              onClick = onGoToConnect,
-              accent = true,
-              modifier = Modifier.fillMaxWidth().testTag("apps_goto_connect_button"),
-            ) {
-              Text("Kết nối TV ngay", color = TextPrimary, fontWeight = FontWeight.SemiBold)
-            }
-          }
-        }
-      }
-
-      // Thẻ Cài APK từ xa
-      item {
-        GlassCard(highlighted = apkInstallState is ApkInstallState.Installing, modifier = Modifier.fillMaxWidth()) {
+        GlassCard(
+          highlighted = apkInstallState is ApkInstallState.Installing,
+          modifier = Modifier.fillMaxWidth(),
+          contentPadding = PaddingValues(14.dp),
+        ) {
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -236,7 +223,7 @@ fun AppsAndApkScreen(
           ) {
             Row(
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               Icon(
                 imageVector = Icons.Rounded.InstallMobile,
@@ -244,214 +231,189 @@ fun AppsAndApkScreen(
                 tint = AccentCyan,
               )
               Text(
-                text = "Cài file APK từ xa lên TV",
+                text = "Cài APK & Dọn đệm TV",
                 style = MaterialTheme.typography.titleMedium,
               )
             }
             HelpQuestionButton(
-              title = "Hướng dẫn cài APK từ xa",
+              title = "Cài APK từ xa & Dọn bộ nhớ đệm",
               steps =
                 listOf(
-                  "Tải sẵn file .apk dành cho Android TV vào bộ nhớ điện thoại của bạn.",
-                  "Nhấn nút 'Chọn file APK để cài lên TV' bên dưới và chọn file .apk cần cài.",
-                  "Giữ màn hình mở trong vài giây đến vài chục giây (tùy dung lượng APK) để truyền qua Wi-Fi và chạy pm install trên TV.",
+                  "Nhấn 'Cài APK lên TV' để chọn file .apk từ điện thoại, ứng dụng sẽ đẩy sang TV và cài đặt tự động qua Wi-Fi.",
+                  "Nhấn 'Dọn đệm TV' để chạy lệnh pm trim-caches xóa rác bộ nhớ đệm toàn TV mà không làm mất tài khoản đăng nhập.",
                 ),
               safetyNote =
-                "Chỉ cài APK từ nguồn uy tín. Một số TV yêu cầu bật 'Cho phép cài đặt ứng dụng không rõ nguồn gốc' hoặc xác nhận trên màn hình TV.",
+                "Chỉ cài file APK từ nguồn tin cậy. Một số TV yêu cầu bật 'Nguồn không xác định' trên TV.",
               testTag = "help_apk_install_button",
             )
           }
 
-          Spacer(modifier = Modifier.height(12.dp))
-
-          when (apkInstallState) {
-            is ApkInstallState.Idle -> {
-              Text(
-                text = "Đẩy trực tiếp file .apk từ điện thoại sang TV qua mạng LAN mà không cần USB.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = TextSecondary,
-              )
-            }
-            is ApkInstallState.Preparing -> {
-              Text(text = apkInstallState.fileName, style = MaterialTheme.typography.bodyMedium)
-              Spacer(modifier = Modifier.height(8.dp))
-              LinearProgressIndicator(
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
-                color = AccentCyan,
-              )
-            }
-            is ApkInstallState.Installing -> {
-              Text(
-                text = "Đang đẩy & cài đặt ${apkInstallState.fileName} (${apkInstallState.fileSizeMb})...",
-                style = MaterialTheme.typography.bodyMedium,
-                color = AccentCyan,
-              )
-              Spacer(modifier = Modifier.height(8.dp))
-              LinearProgressIndicator(
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
-                color = AccentCyan,
-              )
-            }
-            is ApkInstallState.Success -> {
-              Text(
-                text = apkInstallState.message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = StatusConnected,
-              )
-            }
-            is ApkInstallState.Failure -> {
-              Text(
-                text = apkInstallState.message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = StatusError,
-              )
+          if (apkInstallState !is ApkInstallState.Idle) {
+            Spacer(modifier = Modifier.height(8.dp))
+            when (apkInstallState) {
+              is ApkInstallState.Preparing -> {
+                Text(text = apkInstallState.fileName, style = MaterialTheme.typography.bodyMedium)
+                Spacer(modifier = Modifier.height(6.dp))
+                LinearProgressIndicator(
+                  modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
+                  color = AccentCyan,
+                )
+              }
+              is ApkInstallState.Installing -> {
+                Text(
+                  text = "Đang cài ${apkInstallState.fileName} (${apkInstallState.fileSizeMb})...",
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = AccentCyan,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                LinearProgressIndicator(
+                  modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
+                  color = AccentCyan,
+                )
+              }
+              is ApkInstallState.Success -> {
+                Text(
+                  text = apkInstallState.message,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = StatusConnected,
+                )
+              }
+              is ApkInstallState.Failure -> {
+                Text(
+                  text = apkInstallState.message,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = StatusError,
+                )
+              }
+              ApkInstallState.Idle -> Unit
             }
           }
 
-          Spacer(modifier = Modifier.height(12.dp))
+          Spacer(modifier = Modifier.height(10.dp))
           val isBusyApk =
             apkInstallState is ApkInstallState.Preparing ||
               apkInstallState is ApkInstallState.Installing
 
-          Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
             GlassActionButton(
               onClick = {
-                apkPickerLauncher.launch(
-                  arrayOf("application/vnd.android.package-archive", "*/*")
-                )
+                apkPickerLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
               },
               enabled = isConnected && !isBusyApk,
               accent = true,
-              modifier = Modifier.weight(1f).testTag("pick_apk_button"),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+              modifier = Modifier.weight(1.3f).testTag("pick_apk_button"),
             ) {
               Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
               ) {
                 Icon(
                   imageVector = Icons.Rounded.UploadFile,
                   contentDescription = null,
                   tint = AccentCyan,
+                  modifier = Modifier.size(18.dp),
                 )
                 Text(
-                  text = if (isBusyApk) "Đang cài đặt..." else "Chọn file APK cài lên TV",
+                  text = if (isBusyApk) "Đang cài..." else "Cài APK lên TV",
+                  style = MaterialTheme.typography.labelLarge,
                   color = TextPrimary,
-                  fontWeight = FontWeight.SemiBold,
                 )
               }
             }
-            if (apkInstallState is ApkInstallState.Success || apkInstallState is ApkInstallState.Failure) {
-              GlassActionButton(
-                onClick = onResetApkState,
-                modifier = Modifier.testTag("reset_apk_state_button"),
+            GlassActionButton(
+              onClick = onTrimAllCaches,
+              enabled = isConnected,
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+              modifier = Modifier.weight(1f).testTag("trim_all_caches_button"),
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
               ) {
-                Text("Đóng", color = TextSecondary)
+                Icon(
+                  imageVector = Icons.Rounded.CleaningServices,
+                  contentDescription = null,
+                  tint = AccentIndigo,
+                  modifier = Modifier.size(17.dp),
+                )
+                Text(
+                  text = "Dọn đệm TV",
+                  style = MaterialTheme.typography.labelLarge,
+                  color = TextPrimary,
+                )
               }
             }
+          }
+          if (apkInstallState is ApkInstallState.Success || apkInstallState is ApkInstallState.Failure) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+              text = "Đóng thông báo",
+              style = MaterialTheme.typography.labelMedium,
+              color = TextMuted,
+              modifier = Modifier.clickable { onResetApkState() }.padding(vertical = 4.dp),
+            )
           }
         }
       }
 
-      // Thẻ Xóa bộ nhớ đệm toàn TV an toàn
+      // 2. Tính năng Truyền tải File hai chiều (Điện thoại <-> TV)
       item {
-        GlassCard(modifier = Modifier.fillMaxWidth()) {
+        GlassCard(
+          highlighted = fileTransferState is FileTransferState.Transferring,
+          modifier = Modifier.fillMaxWidth(),
+          contentPadding = PaddingValues(14.dp),
+        ) {
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Row(
-              modifier = Modifier.weight(1f),
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               Icon(
-                imageVector = Icons.Rounded.CleaningServices,
+                imageVector = Icons.Rounded.SwapHoriz,
                 contentDescription = null,
-                tint = AccentIndigo,
+                tint = AccentCyan,
               )
-              Column {
-                Text(
-                  text = "Dọn bộ nhớ đệm toàn TV",
-                  style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                  text = "Giải phóng cache tạm thời mà không làm mất tài khoản đăng nhập",
-                  style = MaterialTheme.typography.labelMedium,
-                  color = TextMuted,
-                )
-              }
+              Text(
+                text = "Truyền tải file (Điện thoại ↔ TV)",
+                style = MaterialTheme.typography.titleMedium,
+              )
             }
-            HelpQuestionButton(
-              title = "Xóa bộ nhớ đệm (Cache) đúng cách",
-              steps =
-                listOf(
-                  "Nút 'Dọn đệm toàn TV' chạy lệnh 'pm trim-caches', chỉ xóa file rác tạm thời và giữ nguyên toàn bộ đăng nhập YouTube/Netflix.",
-                  "Nếu một app riêng lẻ bị treo hoặc lỗi giao diện, hãy bấm nút biểu tượng Chổi ở ngay thẻ app đó để chạy 'pm clear' (xóa sạch cả cache lẫn dữ liệu app).",
-                ),
-              safetyNote =
-                "Lưu ý: Chức năng 'Xóa dữ liệu & đệm' trên từng app sẽ đăng xuất tài khoản của riêng app đó và đưa app về trạng thái mới cài.",
-              testTag = "help_clear_cache_button",
-            )
-          }
-
-          Spacer(modifier = Modifier.height(12.dp))
-          GlassActionButton(
-            onClick = onTrimAllCaches,
-            enabled = isConnected,
-            accent = true,
-            modifier = Modifier.fillMaxWidth().testTag("trim_all_caches_button"),
-          ) {
-            Text(
-              text = "Dọn sạch bộ nhớ đệm tạm thời (An toàn)",
-              color = TextPrimary,
-              fontWeight = FontWeight.SemiBold,
-            )
-          }
-        }
-      }
-
-      // Bộ lọc & tìm kiếm danh sách app TV
-      item {
-        GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-          ) {
-            Text(
-              text = "Danh sách ứng dụng trên TV (${apps.size})",
-              style = MaterialTheme.typography.titleMedium,
-            )
             Row(verticalAlignment = Alignment.CenterVertically) {
               HelpQuestionButton(
-                title = "Hướng dẫn Đóng băng app TV",
+                title = "Hướng dẫn truyền tải file qua LAN",
                 steps =
                   listOf(
-                    "Bấm nút Bông tuyết (Đóng băng) để tạm ngừng chạy app quảng cáo, app mặc định ít dùng giúp TV nhẹ và mượt hơn.",
-                    "Chuyển bộ lọc sang 'Đang đóng băng' để xem lại các app đã khóa và bấm Mở lại bất kỳ lúc nào.",
-                    "Bấm nút Tam giác (Play) để khởi chạy nhanh ứng dụng đó lên màn hình TV.",
+                    "Chọn thư mục trên TV (ví dụ Download, Phim, Ảnh) bằng các thẻ bên dưới.",
+                    "Nhấn 'Gửi file sang TV' để chọn bất kỳ file nào (phim, nhạc, ảnh, tài liệu, apk...) trên điện thoại và đẩy thẳng vào thư mục TV đang chọn.",
+                    "Trong danh sách file trên TV bên dưới, nhấn biểu tượng Tải về bên cạnh file để kéo file từ TV về lưu trên điện thoại.",
                   ),
                 safetyNote =
-                  "Tuyệt đối không đóng băng các gói lõi có chữ systemui, settings, keyguard hoặc packageinstaller.",
-                testTag = "help_freeze_apps_button",
+                  "Nên truyền file vào /sdcard/Download hoặc /sdcard/Movies để tránh ghi đè dữ liệu hệ thống TV.",
+                testTag = "help_file_transfer_button",
               )
-              Spacer(modifier = Modifier.width(6.dp))
               IconButton(
-                onClick = onRefreshApps,
-                enabled = isConnected && !isLoadingApps,
-                modifier = Modifier.testTag("refresh_apps_button"),
+                onClick = onRefreshRemoteFiles,
+                enabled = isConnected && !isLoadingRemoteFiles,
+                modifier = Modifier.testTag("refresh_remote_files_button"),
               ) {
-                if (isLoadingApps) {
+                if (isLoadingRemoteFiles) {
                   CircularProgressIndicator(
-                    modifier = Modifier.size(20.dp),
+                    modifier = Modifier.size(18.dp),
                     color = AccentCyan,
                     strokeWidth = 2.dp,
                   )
                 } else {
                   Icon(
                     imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "Tải lại danh sách ứng dụng",
+                    contentDescription = "Làm mới thư mục TV",
                     tint = AccentCyan,
                   )
                 }
@@ -459,30 +421,222 @@ fun AppsAndApkScreen(
             }
           }
 
-          Spacer(modifier = Modifier.height(10.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            QuickTvFolders.forEach { (path, label) ->
+              val selected = remoteDir == path
+              FilterChip(
+                selected = selected,
+                onClick = { onChangeRemoteDir(path) },
+                enabled = isConnected,
+                label = { Text(label) },
+                colors =
+                  FilterChipDefaults.filterChipColors(
+                    containerColor = GlassFillBase,
+                    selectedContainerColor = AccentCyan.copy(alpha = 0.24f),
+                    labelColor = TextSecondary,
+                    selectedLabelColor = TextPrimary,
+                  ),
+                border =
+                  FilterChipDefaults.filterChipBorder(
+                    enabled = true,
+                    selected = selected,
+                    borderColor = GlassBorderLight,
+                    selectedBorderColor = AccentCyan,
+                  ),
+              )
+            }
+          }
 
-          OutlinedTextField(
-            value = searchQuery,
-            onValueChange = onSearchChange,
-            placeholder = { Text("Tìm tên gói hoặc ứng dụng...", color = TextMuted) },
-            leadingIcon = {
-              Icon(imageVector = Icons.Rounded.Search, contentDescription = null, tint = TextMuted)
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(16.dp),
-            colors =
-              OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = AccentCyan,
-                unfocusedBorderColor = GlassBorderLight,
-                focusedContainerColor = GlassFillBase,
-                unfocusedContainerColor = GlassFillBase,
-                focusedTextColor = TextPrimary,
-                unfocusedTextColor = TextPrimary,
-              ),
-            modifier = Modifier.fillMaxWidth().testTag("apps_search_input"),
+          Text(
+            text = "Thư mục TV: $remoteDir",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextMuted,
+            fontFamily = JetBrainsMonoFontFamily,
           )
 
-          Spacer(modifier = Modifier.height(10.dp))
+          if (fileTransferState !is FileTransferState.Idle) {
+            Spacer(modifier = Modifier.height(8.dp))
+            when (fileTransferState) {
+              is FileTransferState.Transferring -> {
+                Text(
+                  text = fileTransferState.message,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = AccentCyan,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                LinearProgressIndicator(
+                  modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
+                  color = AccentCyan,
+                )
+              }
+              is FileTransferState.Success -> {
+                Text(
+                  text = fileTransferState.message,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = StatusConnected,
+                )
+              }
+              is FileTransferState.Failure -> {
+                Text(
+                  text = fileTransferState.message,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = StatusError,
+                )
+              }
+              FileTransferState.Idle -> Unit
+            }
+          }
+
+          Spacer(modifier = Modifier.height(8.dp))
+          val isTransferring = fileTransferState is FileTransferState.Transferring
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            GlassActionButton(
+              onClick = { pushFileLauncher.launch(arrayOf("*/*")) },
+              enabled = isConnected && !isTransferring,
+              accent = true,
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+              modifier = Modifier.weight(1f).testTag("push_file_to_tv_button"),
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.UploadFile,
+                  contentDescription = null,
+                  tint = AccentCyan,
+                  modifier = Modifier.size(18.dp),
+                )
+                Text(
+                  text = if (isTransferring) "Đang truyền..." else "Gửi file sang TV",
+                  style = MaterialTheme.typography.labelLarge,
+                  color = TextPrimary,
+                )
+              }
+            }
+            if (fileTransferState is FileTransferState.Success ||
+              fileTransferState is FileTransferState.Failure
+            ) {
+              GlassActionButton(
+                onClick = onResetFileTransferState,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+              ) {
+                Text("Đóng", color = TextSecondary)
+              }
+            }
+          }
+
+          if (isConnected && remoteFiles.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              remoteFiles.take(8).forEach { file ->
+                Surface(
+                  onClick = {
+                    if (file.isDirectory) {
+                      onChangeRemoteDir(file.fullPath)
+                    } else if (!isTransferring) {
+                      pendingPullRemotePath = file.fullPath
+                      pullCreateDocLauncher.launch(file.name)
+                    }
+                  },
+                  shape = RoundedCornerShape(12.dp),
+                  color = GlassFillBase,
+                  border = BorderStroke(0.8.dp, GlassBorderLight),
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                  ) {
+                    Row(
+                      modifier = Modifier.weight(1f),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                      Icon(
+                        imageVector =
+                          if (file.isDirectory) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
+                        contentDescription = null,
+                        tint = if (file.isDirectory) StatusWarning else AccentCyan,
+                        modifier = Modifier.size(18.dp),
+                      )
+                      Text(
+                        text = file.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    }
+                    if (!file.isDirectory) {
+                      Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = "Tải ${file.name} từ TV về điện thoại",
+                        tint = AccentCyan,
+                        modifier = Modifier.size(18.dp),
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Phần Quản lý ứng dụng TV gọn gàng (đã loại bỏ ô tìm kiếm)
+      item {
+        GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = "Ứng dụng TV (${apps.size})",
+              style = MaterialTheme.typography.titleMedium,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              HelpQuestionButton(
+                title = "Quản lý & Đóng băng ứng dụng",
+                steps =
+                  listOf(
+                    "Chọn bộ lọc Người dùng, Hệ thống hoặc Đóng băng để xem nhanh ứng dụng.",
+                    "Chạm biểu tượng Play để mở app, Bông tuyết để Đóng băng/Mở lại, Chổi để xóa dữ liệu & đệm, Thùng rác để gỡ app.",
+                  ),
+                safetyNote =
+                  "Không đóng băng hoặc gỡ các gói lõi hệ thống như systemui, settings hay launcher chính của TV.",
+                testTag = "help_freeze_apps_button",
+              )
+              IconButton(
+                onClick = onRefreshApps,
+                enabled = isConnected && !isLoadingApps,
+                modifier = Modifier.testTag("refresh_apps_button"),
+              ) {
+                if (isLoadingApps) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    color = AccentCyan,
+                    strokeWidth = 2.dp,
+                  )
+                } else {
+                  Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "Tải lại ứng dụng",
+                    tint = AccentCyan,
+                  )
+                }
+              }
+            }
+          }
 
           Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -516,9 +670,9 @@ fun AppsAndApkScreen(
 
       if (isConnected && apps.isEmpty() && !isLoadingApps) {
         item {
-          GlassCard(modifier = Modifier.fillMaxWidth()) {
+          GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp)) {
             Text(
-              text = "Không tìm thấy ứng dụng phù hợp với bộ lọc hiện tại.",
+              text = "Không có ứng dụng nào trong mục này.",
               style = MaterialTheme.typography.bodyMedium,
               color = TextMuted,
             )
@@ -528,7 +682,7 @@ fun AppsAndApkScreen(
 
       items(apps, key = { it.packageName }) { app ->
         val isAppBusy = busyPackage == app.packageName
-        TvAppItemCard(
+        CompactTvAppRow(
           app = app,
           enabled = isConnected && !isAppBusy,
           isBusy = isAppBusy,
@@ -541,27 +695,24 @@ fun AppsAndApkScreen(
 
       item {
         CollapsibleGuideCard(
-          title = "Giải thích thao tác ứng dụng",
-          summary = "Phân biệt Mở, Đóng băng, Xóa đệm và Gỡ cài đặt",
+          title = "Ghi chú nhanh về Ứng dụng & Truyền file",
+          summary = "Mở, Đóng băng, Xóa đệm và Truyền file qua LAN",
           steps =
             listOf(
-              "Mở app: Khởi chạy ứng dụng trực tiếp trên TV không cần tìm icon.",
-              "Đóng băng / Mở lại: Dùng lệnh pm disable-user để tắt hẳn app chạy ngầm, dễ dàng khôi phục lại.",
-              "Xóa dữ liệu & đệm: Dùng pm clear để đưa app bị lỗi về trạng thái ban đầu.",
-              "Gỡ cài đặt: Xóa hẳn ứng dụng người dùng khỏi bộ nhớ TV.",
+              "Đóng băng (pm disable-user) giúp tắt app quảng cáo/chạy ngầm an toàn mà vẫn mở lại được.",
+              "Truyền file hỗ trợ đẩy mọi file vào bộ nhớ TV hoặc kéo file từ TV về điện thoại qua Wi-Fi.",
             ),
-          safetyNote =
-            "Luôn kiểm tra kỹ tên gói (package name) trước khi Đóng băng hoặc Gỡ các ứng dụng có nhãn Hệ thống.",
+          safetyNote = "Kiểm tra kỹ tên gói trước khi đóng băng hoặc gỡ ứng dụng hệ thống.",
         )
       }
 
-      item { Spacer(modifier = Modifier.height(12.dp)) }
+      item { Spacer(modifier = Modifier.height(10.dp)) }
     }
   }
 }
 
 @Composable
-private fun TvAppItemCard(
+private fun CompactTvAppRow(
   app: TvAppInfo,
   enabled: Boolean,
   isBusy: Boolean,
@@ -572,21 +723,21 @@ private fun TvAppItemCard(
 ) {
   GlassCard(
     modifier = Modifier.fillMaxWidth(),
-    cornerRadius = 20.dp,
-    contentPadding = PaddingValues(14.dp),
+    cornerRadius = 18.dp,
+    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
   ) {
     Row(
       modifier = Modifier.fillMaxWidth(),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(12.dp),
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       Box(
         modifier =
           Modifier
-            .size(42.dp)
+            .size(36.dp)
             .clip(CircleShape)
             .background(
-              if (app.isEnabled) AccentCyan.copy(alpha = 0.16f) else StatusWarning.copy(alpha = 0.16f)
+              if (app.isEnabled) AccentCyan.copy(alpha = 0.15f) else StatusWarning.copy(alpha = 0.15f)
             )
             .border(
               1.dp,
@@ -597,7 +748,7 @@ private fun TvAppItemCard(
       ) {
         if (isBusy) {
           CircularProgressIndicator(
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(16.dp),
             color = AccentCyan,
             strokeWidth = 2.dp,
           )
@@ -606,18 +757,31 @@ private fun TvAppItemCard(
             imageVector = if (app.isEnabled) Icons.Rounded.Android else Icons.Rounded.AcUnit,
             contentDescription = null,
             tint = if (app.isEnabled) AccentCyan else StatusWarning,
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(18.dp),
           )
         }
       }
 
       Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = app.displayName,
-          style = MaterialTheme.typography.titleMedium,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Text(
+            text = app.displayName,
+            style = MaterialTheme.typography.labelLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+          )
+          if (!app.isEnabled) {
+            Text(
+              text = "Đóng băng",
+              style = MaterialTheme.typography.labelSmall,
+              color = StatusWarning,
+            )
+          }
+        }
         Text(
           text = app.packageName,
           style = MaterialTheme.typography.labelSmall,
@@ -626,113 +790,58 @@ private fun TvAppItemCard(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
-        Spacer(modifier = Modifier.height(4.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          AppBadge(
-            text = if (app.isSystem) "Hệ thống" else "Người dùng",
-            isAlert = app.isSystem,
+      }
+
+      Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        IconButton(
+          onClick = onLaunch,
+          enabled = enabled && app.isEnabled,
+          modifier = Modifier.size(38.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.PlayArrow,
+            contentDescription = "Mở ${app.displayName}",
+            tint = if (enabled && app.isEnabled) AccentCyan else TextMuted,
+            modifier = Modifier.size(19.dp),
           )
-          if (!app.isEnabled) {
-            AppBadge(text = "Đã đóng băng", isAlert = true)
-          }
         }
-      }
-    }
-
-    Spacer(modifier = Modifier.height(10.dp))
-
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      GlassActionButton(
-        onClick = onLaunch,
-        enabled = enabled && app.isEnabled,
-        accent = true,
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-        modifier = Modifier.weight(1f),
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.PlayArrow,
-          contentDescription = "Mở ${app.displayName}",
-          tint = AccentCyan,
-          modifier = Modifier.size(18.dp),
-        )
-      }
-      GlassActionButton(
-        onClick = onFreezeClick,
-        enabled = enabled,
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-        modifier = Modifier.weight(1.4f),
-      ) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        IconButton(
+          onClick = onFreezeClick,
+          enabled = enabled,
+          modifier = Modifier.size(38.dp),
         ) {
           Icon(
             imageVector = Icons.Rounded.AcUnit,
-            contentDescription = null,
+            contentDescription = if (app.isEnabled) "Đóng băng ${app.displayName}" else "Mở lại ${app.displayName}",
             tint = if (app.isEnabled) AccentIndigo else StatusConnected,
-            modifier = Modifier.size(16.dp),
+            modifier = Modifier.size(18.dp),
           )
-          Text(
-            text = if (app.isEnabled) "Đóng băng" else "Mở lại",
-            style = MaterialTheme.typography.labelMedium,
-            color = TextPrimary,
+        }
+        IconButton(
+          onClick = onClearCacheClick,
+          enabled = enabled,
+          modifier = Modifier.size(38.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.CleaningServices,
+            contentDescription = "Xóa dữ liệu và đệm ${app.displayName}",
+            tint = StatusWarning,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+        IconButton(
+          onClick = onUninstallClick,
+          enabled = enabled,
+          modifier = Modifier.size(38.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.DeleteForever,
+            contentDescription = "Gỡ ${app.displayName}",
+            tint = StatusError,
+            modifier = Modifier.size(18.dp),
           )
         }
       }
-      GlassActionButton(
-        onClick = onClearCacheClick,
-        enabled = enabled,
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-        modifier = Modifier.weight(1f),
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.CleaningServices,
-          contentDescription = "Xóa dữ liệu và bộ nhớ đệm ${app.displayName}",
-          tint = StatusWarning,
-          modifier = Modifier.size(18.dp),
-        )
-      }
-      GlassActionButton(
-        onClick = onUninstallClick,
-        enabled = enabled,
-        danger = true,
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-        modifier = Modifier.weight(1f),
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.DeleteForever,
-          contentDescription = "Gỡ cài đặt ${app.displayName}",
-          tint = StatusError,
-          modifier = Modifier.size(18.dp),
-        )
-      }
     }
-  }
-}
-
-@Composable
-private fun AppBadge(text: String, isAlert: Boolean) {
-  Box(
-    modifier =
-      Modifier
-        .clip(RoundedCornerShape(8.dp))
-        .background(
-          if (isAlert) StatusWarning.copy(alpha = 0.16f) else GlassFillElevated
-        )
-        .border(
-          width = 0.8.dp,
-          color = if (isAlert) StatusWarning.copy(alpha = 0.45f) else GlassBorderLight,
-          shape = RoundedCornerShape(8.dp),
-        )
-        .padding(horizontal = 8.dp, vertical = 2.dp),
-  ) {
-    Text(
-      text = text,
-      style = MaterialTheme.typography.labelSmall,
-      color = if (isAlert) StatusWarning else TextSecondary,
-    )
   }
 }
