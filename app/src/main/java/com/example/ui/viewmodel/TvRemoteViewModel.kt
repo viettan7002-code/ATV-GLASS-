@@ -271,12 +271,15 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
+  private var initialPreviewJob: Job? = null
+
   fun startLiveMirroring() {
     val connected = _connectionState.value as? TvConnectionState.Connected ?: return
     if (_isMirroringLive.value) return
 
     liveMirrorJob?.cancel()
     liveMirrorJob = null
+    initialPreviewJob?.cancel()
     _isMirroringLive.value = true
     _mirrorError.value = null
     _hasRenderedVideoFrame.value = false
@@ -287,6 +290,26 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
     }
     _liveMirrorMode.value = LiveMirrorMode.VIDEO_H264
     liveMirrorController.start(connected.device.tvWidth, connected.device.tvHeight)
+
+    // Nếu TV đang đứng hình lúc mới mở, lấy ngay 1 ảnh tĩnh nhanh trong lúc chờ H.264 vẽ khung hình đầu
+    if (_tvScreenBitmap.value == null) {
+      initialPreviewJob =
+        viewModelScope.launch {
+          delay(250L)
+          if (
+            _isMirroringLive.value &&
+              _liveMirrorMode.value == LiveMirrorMode.VIDEO_H264 &&
+              !_hasRenderedVideoFrame.value &&
+              _tvScreenBitmap.value == null
+          ) {
+            adbClient.captureTvScreenBitmap().onSuccess { bmp ->
+              if (_tvScreenBitmap.value == null) {
+                _tvScreenBitmap.value = bmp
+              }
+            }
+          }
+        }
+    }
   }
 
   private fun startFastFrameMirrorLoop() {
@@ -326,7 +349,7 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
             },
           )
           if (_isMirroringLive.value) {
-            delay(if (consecutiveErrors > 0) 250L else 40L)
+            delay(if (consecutiveErrors > 0) 200L else 16L)
           }
         }
       }
@@ -337,6 +360,8 @@ class TvRemoteViewModel(application: Application) : AndroidViewModel(application
     _liveMirrorMode.value = LiveMirrorMode.IDLE
     _hasRenderedVideoFrame.value = false
     _isCapturingFrame.value = false
+    initialPreviewJob?.cancel()
+    initialPreviewJob = null
     liveMirrorController.stop()
     liveMirrorJob?.cancel()
     liveMirrorJob = null

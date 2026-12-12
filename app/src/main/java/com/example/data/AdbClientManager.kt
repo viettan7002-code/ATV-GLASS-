@@ -10,12 +10,16 @@ import dadb.AdbConnectException
 import dadb.AdbConnectionClosedException
 import dadb.AdbException
 import dadb.AdbKeyPair
+import dadb.AdbShellPacket
 import dadb.AdbShellResponse
+import dadb.AdbShellStream
 import dadb.AdbStream
 import dadb.AdbTimeoutException
 import dadb.Dadb
 import dadb.InstallResult
 import dadb.SyncResult
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -24,6 +28,8 @@ import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -35,6 +41,16 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
+sealed interface RawCommandStream : AutoCloseable {
+  data class ShellV2(val stream: AdbShellStream) : RawCommandStream {
+    override fun close() = stream.close()
+  }
+
+  data class Exec(val stream: AdbStream) : RawCommandStream {
+    override fun close() = stream.close()
+  }
+}
+
 class AdbClientManager(private val context: Context) {
 
   private val connectionMutex = Mutex()
@@ -42,6 +58,7 @@ class AdbClientManager(private val context: Context) {
   private var activeDadb: Dadb? = null
   private var lastHost: String? = null
   private var lastPort: Int = 5555
+  @Volatile private var rawGzipSupported = true
 
   private fun getOrCreateKeyPair(): AdbKeyPair {
     val privateKeyFile = File(context.filesDir, "adbkey")
@@ -77,6 +94,7 @@ class AdbClientManager(private val context: Context) {
               activeDadb = candidate
               lastHost = ip
               lastPort = port
+              rawGzipSupported = true
 
               val manufacturer =
                 runCatching {
@@ -176,10 +194,16 @@ class AdbClientManager(private val context: Context) {
     }
   }
 
-  suspend fun openRawStream(destination: String): Result<AdbStream> =
+  suspend fun openShellOrExecStream(command: String): Result<RawCommandStream> =
     withContext(Dispatchers.IO) {
       runCatching {
-        withReconnect { dadb -> dadb.open(destination) }
+        withReconnect { dadb ->
+          if (dadb.supportsFeature("shell_v2")) {
+            RawCommandStream.ShellV2(dadb.openShell(command))
+          } else {
+            RawCommandStream.Exec(dadb.open("exec:$command"))
+          }
+        }
       }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
     }
 
@@ -214,41 +238,118 @@ class AdbClientManager(private val context: Context) {
         val localFile = File(context.cacheDir, "tv_screen_capture.png")
         runCatching {
           withReconnect { dadb ->
-            // Ưu tiên đọc luồng ảnh PNG trực tiếp qua exec:screencap -p (không cần ghi file tạm trên TV)
-            val directBytes =
-              runCatching {
-                dadb.open("exec:screencap -p").use { stream ->
-                  stream.source.readByteArray()
+            // 1. Nhanh nhất: đọc raw framebuffer nén gzip -1 (tránh nén PNG chậm trên CPU TV)
+            if (rawGzipSupported) {
+              val gzBytes = runCatching { readCommandStdoutBytes(dadb, "screencap | gzip -1") }.getOrNull()
+              if (gzBytes != null && isGzipHeader(gzBytes)) {
+                val rawBmp = runCatching { decodeGzipRawScreencap(gzBytes, maxDimension = 1024) }.getOrNull()
+                if (rawBmp != null) {
+                  return@withReconnect rawBmp
                 }
-              }.getOrNull()
-
-            if (directBytes != null && isPngHeader(directBytes)) {
-              decodeSampledBitmapFromBytes(directBytes, maxDimension = 1280)
-                ?: throw IllegalStateException("Không giải mã được khung hình trực tiếp từ TV.")
-            } else {
-              val remotePath = "/data/local/tmp/atv_screen.png"
-              val capResp = dadb.shell("screencap -p $remotePath")
-              if (capResp.exitCode != 0) {
-                throw IllegalStateException(
-                  "Không chụp được màn hình TV: ${capResp.allOutput.ifBlank { "Lỗi screencap" }}"
-                )
               }
-
-              when (val pullResult = dadb.pull(localFile, remotePath)) {
-                is SyncResult.Success -> Unit
-                is SyncResult.Failure ->
-                  throw IllegalStateException("Không tải được ảnh màn hình TV: ${pullResult.reason}")
-              }
-
-              decodeSampledBitmapFromFile(localFile.absolutePath, maxDimension = 1280)
-                ?: throw IllegalStateException("Không giải mã được khung hình màn hình TV.")
+              rawGzipSupported = false
             }
+
+            // 2. Luồng PNG trực tiếp qua shell_v2 hoặc exec (không cần ghi file tạm)
+            val pngBytes = runCatching { readCommandStdoutBytes(dadb, "screencap -p") }.getOrNull()
+            if (pngBytes != null && isPngHeader(pngBytes)) {
+              return@withReconnect decodeSampledBitmapFromBytes(pngBytes, maxDimension = 1024)
+                ?: throw IllegalStateException("Không giải mã được khung hình trực tiếp từ TV.")
+            }
+
+            // 3. Dự phòng ghi file tạm và pull
+            val remotePath = "/data/local/tmp/atv_screen.png"
+            val capResp = dadb.shell("screencap -p $remotePath")
+            if (capResp.exitCode != 0) {
+              throw IllegalStateException(
+                "Không chụp được màn hình TV: ${capResp.allOutput.ifBlank { "Lỗi screencap" }}"
+              )
+            }
+
+            when (val pullResult = dadb.pull(localFile, remotePath)) {
+              is SyncResult.Success -> Unit
+              is SyncResult.Failure ->
+                throw IllegalStateException("Không tải được ảnh màn hình TV: ${pullResult.reason}")
+            }
+
+            decodeSampledBitmapFromFile(localFile.absolutePath, maxDimension = 1024)
+              ?: throw IllegalStateException("Không giải mã được khung hình màn hình TV.")
           }
         }.also {
           localFile.delete()
         }.recoverCatching { throw IllegalStateException(mapAdbErrorToVietnamese(it), it) }
       }
     }
+
+  private fun readCommandStdoutBytes(dadb: Dadb, command: String): ByteArray? {
+    if (dadb.supportsFeature("shell_v2")) {
+      dadb.openShell(command).use { shellStream ->
+        val out = ByteArrayOutputStream(256 * 1024)
+        while (true) {
+          val packet = runCatching { shellStream.read() }.getOrNull() ?: break
+          when (packet) {
+            is AdbShellPacket.StdOut -> out.write(packet.payload)
+            is AdbShellPacket.Exit -> {
+              val code = packet.payload.firstOrNull()?.toInt()?.and(0xFF) ?: 0
+              return if (code == 0 && out.size() > 0) out.toByteArray() else null
+            }
+            is AdbShellPacket.StdError -> Unit
+          }
+        }
+        return if (out.size() > 0) out.toByteArray() else null
+      }
+    } else {
+      dadb.open("exec:$command").use { stream ->
+        val bytes = stream.source.readByteArray()
+        return if (bytes.isNotEmpty()) bytes else null
+      }
+    }
+  }
+
+  private fun isGzipHeader(bytes: ByteArray): Boolean {
+    return bytes.size >= 10 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()
+  }
+
+  private fun decodeGzipRawScreencap(gzBytes: ByteArray, maxDimension: Int): Bitmap? {
+    val raw =
+      GZIPInputStream(ByteArrayInputStream(gzBytes)).use { gz ->
+        gz.readBytes()
+      }
+    if (raw.size < 16) return null
+
+    val width = readIntLe(raw, 0)
+    val height = readIntLe(raw, 4)
+    val format = readIntLe(raw, 8)
+    // Format 1 = PIXEL_FORMAT_RGBA_8888
+    if (format != 1 || width !in 64..7680 || height !in 64..4320) return null
+
+    val expectedPixelBytes = width.toLong() * height.toLong() * 4L
+    if (expectedPixelBytes > 64L * 1024L * 1024L) return null
+    val headerSize = raw.size - expectedPixelBytes.toInt()
+    if (headerSize != 12 && headerSize != 16) return null
+
+    val fullBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    fullBitmap.copyPixelsFromBuffer(ByteBuffer.wrap(raw, headerSize, expectedPixelBytes.toInt()))
+
+    val maxSide = maxOf(width, height)
+    if (maxSide <= maxDimension) return fullBitmap
+
+    val scale = maxDimension.toFloat() / maxSide.toFloat()
+    val scaledW = (width * scale).toInt().coerceAtLeast(1)
+    val scaledH = (height * scale).toInt().coerceAtLeast(1)
+    val scaled = Bitmap.createScaledBitmap(fullBitmap, scaledW, scaledH, true)
+    if (scaled !== fullBitmap) {
+      fullBitmap.recycle()
+    }
+    return scaled
+  }
+
+  private fun readIntLe(data: ByteArray, offset: Int): Int {
+    return (data[offset].toInt() and 0xFF) or
+      ((data[offset + 1].toInt() and 0xFF) shl 8) or
+      ((data[offset + 2].toInt() and 0xFF) shl 16) or
+      ((data[offset + 3].toInt() and 0xFF) shl 24)
+  }
 
   private fun isPngHeader(bytes: ByteArray): Boolean {
     return bytes.size >= 8 &&

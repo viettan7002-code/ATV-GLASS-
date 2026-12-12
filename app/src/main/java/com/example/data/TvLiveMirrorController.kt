@@ -4,10 +4,11 @@ import android.graphics.PixelFormat
 import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
-import dadb.AdbStream
+import dadb.AdbShellPacket
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
@@ -34,10 +35,11 @@ class TvLiveMirrorController(
   private val codecLock = Any()
 
   private var streamJob: Job? = null
-  private var activeStream: AdbStream? = null
+  private var outputDrainerJob: Job? = null
+  private var activeStream: RawCommandStream? = null
 
-  private var mediaCodec: MediaCodec? = null
-  private var isCodecConfigured = false
+  @Volatile private var mediaCodec: MediaCodec? = null
+  @Volatile private var isCodecConfigured = false
   private var activeSurface: Surface? = null
 
   private var drainReader: ImageReader? = null
@@ -46,9 +48,9 @@ class TvLiveMirrorController(
   private var spsUnit: ByteArray? = null
   private var ppsUnit: ByteArray? = null
   private val pendingVclUnits = ArrayDeque<ByteArray>()
-  private var streamWidth = 1280
-  private var streamHeight = 720
-  private var firstFrameNotified = false
+  private var streamWidth = 1024
+  private var streamHeight = 576
+  @Volatile private var firstFrameNotified = false
 
   fun attachSurface(surface: Surface) {
     synchronized(codecLock) {
@@ -75,48 +77,73 @@ class TvLiveMirrorController(
   }
 
   fun start(tvWidth: Int, tvHeight: Int) {
-    stop()
+    val previousJob = streamJob
+    val hadPrevious = running.getAndSet(false) || previousJob != null
+    runCatching { activeStream?.close() }
+    activeStream = null
+    releaseCodecAndDrain()
+
     running.set(true)
     firstFrameNotified = false
 
     val (targetW, targetH) = computeStreamSize(tvWidth, tvHeight)
+    val nativeW = if (tvWidth > 0) tvWidth else 1920
+    val nativeH = if (tvHeight > 0) tvHeight else 1080
     streamWidth = targetW
     streamHeight = targetH
 
     streamJob =
       scope.launch(Dispatchers.IO) {
+        // Chờ luồng cũ đóng hẳn trước khi mở luồng mới để tránh pkill giết nhầm phiên mới
+        if (hadPrevious) {
+          runCatching { previousJob?.cancelAndJoin() }
+          adbClient.stopRemoteScreenRecord()
+          delay(120)
+        }
+        if (!isActive || !running.get()) return@launch
+
         val commands =
           listOf(
-            "exec:screenrecord --output-format=h264 --bit-rate 2000000 --time-limit 180 --size ${targetW}x${targetH} -",
-            "exec:screenrecord --output-format=h264 --bit-rate 2000000 --time-limit 180 -",
+            MirrorCommand(
+              cmd = "screenrecord --output-format=h264 --bit-rate 1200000 --time-limit 180 --size ${targetW}x${targetH} -",
+              initW = targetW,
+              initH = targetH,
+            ),
+            MirrorCommand(
+              cmd = "screenrecord --output-format=h264 --bit-rate 1200000 --time-limit 180 -",
+              initW = nativeW,
+              initH = nativeH,
+            ),
           )
 
-        var workingCommand: String? = null
+        var workingCommand: MirrorCommand? = null
         var commandIndex = 0
         var lastErrorMsg = "TV không hỗ trợ luồng video H.264 trực tiếp"
 
         while (isActive && running.get()) {
-          val cmd = workingCommand ?: commands.getOrNull(commandIndex)
-          if (cmd == null) {
+          val candidate = workingCommand ?: commands.getOrNull(commandIndex)
+          if (candidate == null) {
             onFallbackToFrameMode(lastErrorMsg)
             break
           }
 
-          val sessionResult = runSingleH264Session(cmd)
+          streamWidth = candidate.initW
+          streamHeight = candidate.initH
+
+          val sessionResult = runSingleH264Session(candidate.cmd)
           if (!running.get() || !isActive) break
 
           when (sessionResult) {
             SessionOutcome.RENEW_NEEDED -> {
-              workingCommand = cmd
-              delay(80)
+              workingCommand = candidate
+              delay(60)
             }
             is SessionOutcome.Failed -> {
               lastErrorMsg = sessionResult.reason
               if (workingCommand != null) {
-                // Luồng từng hoạt động bị ngắt giữa chừng -> thử mở lại 1 lần trước khi fallback
                 workingCommand = null
-                commandIndex = commands.indexOf(cmd).coerceAtLeast(0)
-                delay(200)
+                commandIndex = commands.indexOf(candidate).coerceAtLeast(0)
+                delay(150)
               } else {
                 commandIndex++
               }
@@ -127,19 +154,27 @@ class TvLiveMirrorController(
   }
 
   fun stop() {
-    running.set(false)
+    val wasRunning = running.getAndSet(false)
     val job = streamJob
     streamJob = null
     runCatching { activeStream?.close() }
     activeStream = null
 
-    scope.launch(Dispatchers.IO) {
-      runCatching { job?.cancelAndJoin() }
-      adbClient.stopRemoteScreenRecord()
-    }
-
     releaseCodecAndDrain()
+
+    if (wasRunning || job != null) {
+      scope.launch(Dispatchers.IO) {
+        runCatching { job?.cancelAndJoin() }
+        adbClient.stopRemoteScreenRecord()
+      }
+    }
   }
+
+  private data class MirrorCommand(
+    val cmd: String,
+    val initW: Int,
+    val initH: Int,
+  )
 
   private sealed interface SessionOutcome {
     data object RENEW_NEEDED : SessionOutcome
@@ -147,7 +182,7 @@ class TvLiveMirrorController(
   }
 
   private suspend fun runSingleH264Session(command: String): SessionOutcome {
-    val openResult = adbClient.openRawStream(command)
+    val openResult = adbClient.openShellOrExecStream(command)
     val stream =
       openResult.getOrElse { err ->
         return SessionOutcome.Failed(err.message ?: "Không mở được luồng screenrecord")
@@ -159,17 +194,49 @@ class TvLiveMirrorController(
     var receivedHeader = false
     var decodedAnyFrame = false
     var failureReason: String? = null
+    val stderrBuffer = StringBuilder()
 
     val readerJob =
       scope.launch(Dispatchers.IO) {
         try {
-          val input = stream.source.inputStream()
-          val buf = ByteArray(16 * 1024)
-          while (isActive && running.get()) {
-            val readCount = input.read(buf)
-            if (readCount < 0) break
-            if (readCount > 0) {
-              chunkChannel.send(buf.copyOf(readCount))
+          when (stream) {
+            is RawCommandStream.ShellV2 -> {
+              while (isActive && running.get()) {
+                val packet = stream.stream.read()
+                when (packet) {
+                  is AdbShellPacket.StdOut -> {
+                    if (packet.payload.isNotEmpty()) {
+                      chunkChannel.send(packet.payload)
+                    }
+                  }
+                  is AdbShellPacket.StdError -> {
+                    if (packet.payload.isNotEmpty() && stderrBuffer.length < 300) {
+                      stderrBuffer.append(String(packet.payload, Charsets.UTF_8))
+                    }
+                  }
+                  is AdbShellPacket.Exit -> {
+                    val code = packet.payload.firstOrNull()?.toInt()?.and(0xFF) ?: 0
+                    if (code != 0 && failureReason == null) {
+                      val errDetail = stderrBuffer.toString().trim()
+                      failureReason =
+                        if (errDetail.isNotEmpty()) "screenrecord lỗi ($code): $errDetail"
+                        else "screenrecord thoát với mã $code"
+                    }
+                    break
+                  }
+                }
+              }
+            }
+            is RawCommandStream.Exec -> {
+              val input = stream.stream.source.inputStream()
+              val buf = ByteArray(16 * 1024)
+              while (isActive && running.get()) {
+                val readCount = input.read(buf)
+                if (readCount < 0) break
+                if (readCount > 0) {
+                  chunkChannel.send(buf.copyOf(readCount))
+                }
+              }
             }
           }
         } catch (_: Throwable) {
@@ -184,14 +251,12 @@ class TvLiveMirrorController(
       val basePtsUs = System.nanoTime() / 1000L
 
       while (currentCoroutineContext().isActive && running.get()) {
-        val chunk = withTimeoutOrNull(35L) { chunkChannel.receiveCatching() }
+        val chunk = withTimeoutOrNull(140L) { chunkChannel.receiveCatching() }
 
         if (chunk != null) {
           if (chunk.isClosed) {
             extractor.flushAll { nal ->
-              if (handleNalUnit(nal, basePtsUs)) {
-                decodedAnyFrame = true
-              }
+              if (handleNalUnit(nal, basePtsUs)) decodedAnyFrame = true
               if (spsUnit != null && ppsUnit != null) receivedHeader = true
             }
             break
@@ -199,28 +264,28 @@ class TvLiveMirrorController(
           val bytes = chunk.getOrNull()
           if (bytes != null) {
             if (!extractor.append(bytes)) {
-              failureReason = "TV trả về dữ liệu không phải luồng H.264"
+              val textMsg = stderrBuffer.toString().trim()
+              failureReason = textMsg.ifEmpty { "TV trả về dữ liệu không phải luồng H.264" }
               break
             }
             extractor.drainCompleteUnits { nal ->
-              if (handleNalUnit(nal, basePtsUs)) {
-                decodedAnyFrame = true
-              }
+              if (handleNalUnit(nal, basePtsUs)) decodedAnyFrame = true
               if (spsUnit != null && ppsUnit != null) receivedHeader = true
             }
           }
         } else {
-          // Không có byte mới trong 35ms -> đẩy nốt frame hiện tại để màn hình tĩnh hiển thị ngay
+          // Không có byte mới trong 140ms -> TV đang đứng hình, đẩy nốt NAL cuối để hiển thị ngay
           extractor.flushTrailingUnit { nal ->
-            if (handleNalUnit(nal, basePtsUs)) {
-              decodedAnyFrame = true
-            }
+            if (handleNalUnit(nal, basePtsUs)) decodedAnyFrame = true
             if (spsUnit != null && ppsUnit != null) receivedHeader = true
           }
 
           val elapsed = System.currentTimeMillis() - sessionStartMs
-          if ((!receivedHeader && elapsed > 2_800L) || (!firstFrameNotified && elapsed > 3_800L)) {
-            failureReason = "TV không phản hồi khung hình video trực tiếp kịp thời"
+          if ((!receivedHeader && elapsed > 1_800L) || (!firstFrameNotified && elapsed > 2_600L)) {
+            val errDetail = stderrBuffer.toString().trim()
+            failureReason =
+              if (errDetail.isNotEmpty()) errDetail
+              else "TV không phản hồi khung hình video trực tiếp kịp thời"
             break
           }
         }
@@ -235,10 +300,11 @@ class TvLiveMirrorController(
 
     if (!running.get()) return SessionOutcome.Failed("Đã dừng")
     if (failureReason != null) return SessionOutcome.Failed(failureReason!!)
-    return if (receivedHeader || decodedAnyFrame) {
+    return if (receivedHeader || decodedAnyFrame || firstFrameNotified) {
       SessionOutcome.RENEW_NEEDED
     } else {
-      SessionOutcome.Failed("Luồng screenrecord kết thúc mà không có khung hình")
+      val errDetail = stderrBuffer.toString().trim()
+      SessionOutcome.Failed(errDetail.ifEmpty { "Luồng screenrecord kết thúc mà không có khung hình" })
     }
   }
 
@@ -247,29 +313,39 @@ class TvLiveMirrorController(
     if (nal.size <= 4) return false
     val nalType = nal[4].toInt() and 0x1F
 
-    synchronized(codecLock) {
+    val queuedAll = synchronized(codecLock) {
       when (nalType) {
         7 -> {
+          val spsChanged = spsUnit == null || !nal.contentEquals(spsUnit)
           spsUnit = nal
-          resetCodecIfConfigChangedLocked()
+          if (spsChanged && isCodecConfigured) {
+            resetCodecLocked()
+          } else if (ppsUnit != null && !isCodecConfigured) {
+            activeSurface?.let { surface ->
+              configureAndStartCodecLocked(surface)
+              true
+            }
+          }
           return false
         }
         8 -> {
+          val ppsChanged = ppsUnit == null || !nal.contentEquals(ppsUnit)
           ppsUnit = nal
-          if (spsUnit != null && !isCodecConfigured) {
-            val targetSurface = activeSurface
-            if (targetSurface != null) {
-              configureAndStartCodecLocked(targetSurface)
-              flushPendingUnitsLocked()
+          if (ppsChanged && isCodecConfigured) {
+            resetCodecLocked()
+          } else if (spsUnit != null && !isCodecConfigured) {
+            activeSurface?.let { surface ->
+              configureAndStartCodecLocked(surface)
+              true
             }
           }
           return false
         }
         else -> {
           if (!isCodecConfigured) {
-            if (spsUnit != null && ppsUnit != null && activeSurface != null) {
-              configureAndStartCodecLocked(activeSurface!!)
-              flushPendingUnitsLocked()
+            val surface = activeSurface
+            if (spsUnit != null && ppsUnit != null && surface != null) {
+              configureAndStartCodecLocked(surface)
             } else {
               if (nalType == 5) {
                 pendingVclUnits.clear()
@@ -280,42 +356,89 @@ class TvLiveMirrorController(
               return false
             }
           }
-          return feedNalToCodecLocked(nal, nalType, basePtsUs)
+          true
         }
       }
     }
+    if (!queuedAll) return false
+    flushPendingUnitsOutsideLock()
+    return feedNalToCodec(nal, nalType, basePtsUs)
   }
 
-  private fun resetCodecIfConfigChangedLocked() {
-    if (isCodecConfigured) {
-      runCatching {
-        mediaCodec?.stop()
-        mediaCodec?.release()
-      }
-      mediaCodec = null
-      isCodecConfigured = false
-      ppsUnit = null
-      pendingVclUnits.clear()
+  private fun resetCodecLocked() {
+    isCodecConfigured = false
+    outputDrainerJob?.cancel()
+    outputDrainerJob = null
+    runCatching {
+      mediaCodec?.stop()
+      mediaCodec?.release()
     }
+    mediaCodec = null
+    pendingVclUnits.clear()
   }
 
   private fun configureAndStartCodecLocked(surface: Surface) {
     val sps = spsUnit ?: return
     val pps = ppsUnit ?: return
+    outputDrainerJob?.cancel()
+    outputDrainerJob = null
     runCatching {
       mediaCodec?.stop()
       mediaCodec?.release()
     }
+
+    val csdCombined = ByteArray(sps.size + pps.size)
+    System.arraycopy(sps, 0, csdCombined, 0, sps.size)
+    System.arraycopy(pps, 0, csdCombined, sps.size, pps.size)
+
     val format =
       MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, streamWidth, streamHeight).apply {
-        setByteBuffer("csd-0", ByteBuffer.wrap(sps))
-        setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+        setByteBuffer("csd-0", ByteBuffer.wrap(csdCombined))
+        setInteger(MediaFormat.KEY_PRIORITY, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
       }
+
     val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
     decoder.configure(format, surface, null, 0)
     decoder.start()
     mediaCodec = decoder
     isCodecConfigured = true
+
+    startOutputDrainerLocked(decoder)
+  }
+
+  private fun startOutputDrainerLocked(decoder: MediaCodec) {
+    outputDrainerJob?.cancel()
+    outputDrainerJob =
+      scope.launch(Dispatchers.IO) {
+        val bufferInfo = MediaCodec.BufferInfo()
+        while (isActive && running.get() && isCodecConfigured && mediaCodec === decoder) {
+          try {
+            val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 20_000L)
+            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+              val outFmt = decoder.outputFormat
+              val w = outFmt.getIntegerOrNull(MediaFormat.KEY_WIDTH)
+              val h = outFmt.getIntegerOrNull(MediaFormat.KEY_HEIGHT)
+              if (w != null && h != null && w > 0 && h > 0) {
+                streamWidth = w
+                streamHeight = h
+                onVideoSizeChanged(w, h)
+              }
+            } else if (outIdx >= 0) {
+              val doRender = bufferInfo.size > 0
+              decoder.releaseOutputBuffer(outIdx, doRender)
+              if (doRender && !firstFrameNotified) {
+                firstFrameNotified = true
+                onFirstFrameRendered()
+              }
+            }
+          } catch (_: Throwable) {
+            break
+          }
+        }
+      }
   }
 
   private fun flushPendingUnitsLocked() {
@@ -323,51 +446,51 @@ class TvLiveMirrorController(
     while (pendingVclUnits.isNotEmpty() && isCodecConfigured) {
       val unit = pendingVclUnits.removeFirst()
       val nalType = unit[4].toInt() and 0x1F
-      feedNalToCodecLocked(unit, nalType, basePts)
+      feedNalToCodecLockedQuick(unit, nalType, basePts)
     }
   }
 
-  private fun feedNalToCodecLocked(nal: ByteArray, nalType: Int, basePtsUs: Long): Boolean {
-    val decoder = mediaCodec ?: return false
-    var rendered = false
-    val inputIdx = decoder.dequeueInputBuffer(15_000L)
-    if (inputIdx >= 0) {
-      val inputBuffer = decoder.getInputBuffer(inputIdx)
-      if (inputBuffer != null) {
-        inputBuffer.clear()
-        inputBuffer.put(nal)
-        val ptsUs = (System.nanoTime() / 1000L - basePtsUs).coerceAtLeast(0L)
-        val flags = if (nalType == 5) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-        decoder.queueInputBuffer(inputIdx, 0, nal.size, ptsUs, flags)
+  private fun flushPendingUnitsOutsideLock() {
+    val units =
+      synchronized(codecLock) {
+        if (pendingVclUnits.isEmpty()) return
+        val copy = pendingVclUnits.toList()
+        pendingVclUnits.clear()
+        copy
       }
+    val basePts = System.nanoTime() / 1000L
+    for (unit in units) {
+      val nalType = unit[4].toInt() and 0x1F
+      feedNalToCodec(unit, nalType, basePts)
     }
+  }
 
-    val bufferInfo = MediaCodec.BufferInfo()
-    var outIdx = decoder.dequeueOutputBuffer(bufferInfo, 0L)
-    while (outIdx >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-      if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-        val outFmt = decoder.outputFormat
-        val w = outFmt.getIntegerOrNull(MediaFormat.KEY_WIDTH)
-        val h = outFmt.getIntegerOrNull(MediaFormat.KEY_HEIGHT)
-        if (w != null && h != null && w > 0 && h > 0) {
-          streamWidth = w
-          streamHeight = h
-          onVideoSizeChanged(w, h)
-        }
-      } else if (outIdx >= 0) {
-        val doRender = bufferInfo.size > 0
-        decoder.releaseOutputBuffer(outIdx, doRender)
-        if (doRender) {
-          rendered = true
-          if (!firstFrameNotified) {
-            firstFrameNotified = true
-            onFirstFrameRendered()
-          }
-        }
-      }
-      outIdx = decoder.dequeueOutputBuffer(bufferInfo, 0L)
+  private fun feedNalToCodecLockedQuick(nal: ByteArray, nalType: Int, basePtsUs: Long): Boolean {
+    val decoder = mediaCodec ?: return false
+    val inputIdx = decoder.dequeueInputBuffer(0L)
+    if (inputIdx >= 0) {
+      val inputBuffer = decoder.getInputBuffer(inputIdx) ?: return false
+      inputBuffer.clear()
+      inputBuffer.put(nal)
+      val ptsUs = (System.nanoTime() / 1000L - basePtsUs).coerceAtLeast(0L)
+      val flags = if (nalType == 5) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+      decoder.queueInputBuffer(inputIdx, 0, nal.size, ptsUs, flags)
+      return true
     }
-    return rendered
+    return false
+  }
+
+  private fun feedNalToCodec(nal: ByteArray, nalType: Int, basePtsUs: Long): Boolean {
+    for (attempt in 0..20) {
+      if (!running.get() || !isCodecConfigured) return false
+      val queued =
+        synchronized(codecLock) {
+          feedNalToCodecLockedQuick(nal, nalType, basePtsUs)
+        }
+      if (queued) return true
+      Thread.sleep(6)
+    }
+    return false
   }
 
   private fun getOrCreateDrainSurfaceLocked(): Surface {
@@ -388,6 +511,8 @@ class TvLiveMirrorController(
   private fun releaseCodecAndDrain() {
     synchronized(codecLock) {
       isCodecConfigured = false
+      outputDrainerJob?.cancel()
+      outputDrainerJob = null
       spsUnit = null
       ppsUnit = null
       pendingVclUnits.clear()
@@ -407,7 +532,7 @@ class TvLiveMirrorController(
     val w = if (tvWidth > 0) tvWidth else 1920
     val h = if (tvHeight > 0) tvHeight else 1080
     val maxSide = maxOf(w, h)
-    val scale = if (maxSide > 1280) 1280f / maxSide.toFloat() else 1f
+    val scale = if (maxSide > 1024) 1024f / maxSide.toFloat() else 1f
     val scaledW = ((w * scale).toInt() / 16) * 16
     val scaledH = ((h * scale).toInt() / 16) * 16
     return scaledW.coerceAtLeast(320) to scaledH.coerceAtLeast(240)
@@ -459,7 +584,7 @@ class TvLiveMirrorController(
 
     fun flushTrailingUnit(onUnit: (ByteArray) -> Unit) {
       val first = findStartCode(bytes, 0)
-      if (first == 0 && bytes.size > startCodeLength(bytes, 0)) {
+      if (first == 0 && bytes.size > startCodeLength(bytes, 0) + 4) {
         onUnit(bytes)
         buffer.reset()
         bytes = ByteArray(0)

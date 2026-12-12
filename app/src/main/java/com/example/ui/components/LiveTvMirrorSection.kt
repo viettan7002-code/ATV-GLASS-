@@ -96,7 +96,8 @@ fun LiveTvMirrorCard(
       isMirroringLive && liveMirrorMode == LiveMirrorMode.VIDEO_H264 ->
         "Đang kết nối luồng video từ TV..."
       isMirroringLive && liveMirrorMode == LiveMirrorMode.FRAME_STREAM ->
-        "Đang cập nhật trực tiếp (Khung hình) • Chạm để bấm"
+        "Đang cập nhật trực tiếp (Khung hình nhanh) • Chạm để bấm"
+      mirrorError != null -> mirrorError
       else -> "Xem và chạm trực tiếp lên màn hình TV"
     }
 
@@ -118,7 +119,12 @@ fun LiveTvMirrorCard(
         Icon(
           imageVector = Icons.Rounded.LiveTv,
           contentDescription = null,
-          tint = if (isMirroringLive) StatusConnected else AccentCyan,
+          tint =
+            when {
+              isMirroringLive -> StatusConnected
+              mirrorError != null -> StatusError
+              else -> AccentCyan
+            },
         )
         Column {
           Text(
@@ -128,7 +134,12 @@ fun LiveTvMirrorCard(
           Text(
             text = statusSubtitle,
             style = MaterialTheme.typography.labelMedium,
-            color = if (isMirroringLive) StatusConnected else TextMuted,
+            color =
+              when {
+                isMirroringLive -> StatusConnected
+                mirrorError != null -> StatusError
+                else -> TextMuted
+              },
           )
         }
       }
@@ -173,6 +184,18 @@ fun LiveTvMirrorCard(
           .border(1.dp, GlassBorderLight, RoundedCornerShape(18.dp)),
       contentAlignment = Alignment.Center,
     ) {
+      if (isMirroringLive && liveMirrorMode == LiveMirrorMode.VIDEO_H264 && !isFullscreenOpen) {
+        LiveTvTextureSurface(
+          isVisible = hasRenderedVideoFrame,
+          onAttachSurface = onAttachSurface,
+          onDetachSurface = onDetachSurface,
+          onTap = { nx, ny ->
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            onSendScreenTap(nx, ny)
+          },
+          modifier = Modifier.fillMaxSize().testTag("tv_live_video_surface"),
+        )
+      }
       if (tvScreenBitmap != null && (!isMirroringLive || liveMirrorMode != LiveMirrorMode.VIDEO_H264 || !hasRenderedVideoFrame)) {
         InteractiveTvScreenImage(
           bitmap = tvScreenBitmap,
@@ -181,18 +204,6 @@ fun LiveTvMirrorCard(
             onSendScreenTap(nx, ny)
           },
           modifier = Modifier.fillMaxSize().testTag("tv_live_screen_canvas"),
-        )
-      }
-
-      if (isMirroringLive && liveMirrorMode == LiveMirrorMode.VIDEO_H264 && !isFullscreenOpen) {
-        LiveTvTextureSurface(
-          onAttachSurface = onAttachSurface,
-          onDetachSurface = onDetachSurface,
-          onTap = { nx, ny ->
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-            onSendScreenTap(nx, ny)
-          },
-          modifier = Modifier.fillMaxSize().testTag("tv_live_video_surface"),
         )
       }
 
@@ -334,9 +345,11 @@ fun FullscreenTvMirrorDialog(
           }
 
         Box(modifier = frameModifier, contentAlignment = Alignment.Center) {
-          if (tvScreenBitmap != null && (!isMirroringLive || liveMirrorMode != LiveMirrorMode.VIDEO_H264 || !hasRenderedVideoFrame)) {
-            InteractiveTvScreenImage(
-              bitmap = tvScreenBitmap,
+          if (isMirroringLive && liveMirrorMode == LiveMirrorMode.VIDEO_H264) {
+            LiveTvTextureSurface(
+              isVisible = hasRenderedVideoFrame,
+              onAttachSurface = onAttachSurface,
+              onDetachSurface = onDetachSurface,
               onTap = { nx, ny ->
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 onSendScreenTap(nx, ny)
@@ -344,10 +357,9 @@ fun FullscreenTvMirrorDialog(
               modifier = Modifier.fillMaxSize(),
             )
           }
-          if (isMirroringLive && liveMirrorMode == LiveMirrorMode.VIDEO_H264) {
-            LiveTvTextureSurface(
-              onAttachSurface = onAttachSurface,
-              onDetachSurface = onDetachSurface,
+          if (tvScreenBitmap != null && (!isMirroringLive || liveMirrorMode != LiveMirrorMode.VIDEO_H264 || !hasRenderedVideoFrame)) {
+            InteractiveTvScreenImage(
+              bitmap = tvScreenBitmap,
               onTap = { nx, ny ->
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 onSendScreenTap(nx, ny)
@@ -390,6 +402,7 @@ fun FullscreenTvMirrorDialog(
 
 @Composable
 private fun LiveTvTextureSurface(
+  isVisible: Boolean,
   onAttachSurface: (Surface) -> Unit,
   onDetachSurface: (Surface) -> Unit,
   onTap: (normalizedX: Float, normalizedY: Float) -> Unit,
@@ -413,7 +426,7 @@ private fun LiveTvTextureSurface(
   AndroidView(
     factory = { context ->
       TextureView(context).apply {
-        isOpaque = false
+        alpha = if (isVisible) 1f else 0f
         surfaceTextureListener =
           object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
@@ -436,6 +449,9 @@ private fun LiveTvTextureSurface(
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
           }
       }
+    },
+    update = { view ->
+      view.alpha = if (isVisible) 1f else 0f
     },
     modifier =
       modifier.pointerInput(Unit) {
