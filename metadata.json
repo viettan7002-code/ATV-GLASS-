@@ -1,0 +1,6 @@
+{
+  "name": "Điều Khiển TV",
+  "description": "Ứng dụng điều khiển Android TV qua mạng LAN bằng giao thức ADB TCP/IP (cổng 5555) với giao diện Liquid Glass tiếng Việt, remote trực quan, cài đặt APK từ xa, quản lý ứng dụng và dòng lệnh Shell.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
